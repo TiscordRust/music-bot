@@ -135,7 +135,7 @@ impl ResolvedStream {
         }
     }
 
-    fn with_match(mut self, draft: &TrackDraft) -> Self {
+    pub(crate) fn with_match(mut self, draft: &TrackDraft) -> Self {
         self.matched_source = Some(draft.source.clone());
         self.matched_title = Some(draft.title.clone());
         self.matched_artist = Some(draft.artist.clone());
@@ -2712,6 +2712,121 @@ impl NativeResolver {
         None
     }
 
+    /// Searches tracks following explicit source selection or the default priority order:
+    /// **YouTube Music → YouTube → SoundCloud**, ranking clean original titles above remixes/variants.
+    pub async fn search_with_priority(
+        &self,
+        query: &str,
+        source: &str,
+        limit: usize,
+    ) -> ApiResult<(Vec<TrackDraft>, &'static str)> {
+        let fetch_limit = limit.max(6);
+        match source {
+            "soundcloud" => {
+                let mut tracks = self.search_soundcloud(query, fetch_limit).await?;
+                rank_search_results(query, &mut tracks);
+                tracks.truncate(limit);
+                Ok((tracks, "soundcloud"))
+            }
+            "youtube" => {
+                let mut tracks = self.search_youtube(query, false, fetch_limit).await?;
+                rank_search_results(query, &mut tracks);
+                tracks.truncate(limit);
+                Ok((tracks, "youtube"))
+            }
+            "ytmusic" => {
+                let mut tracks = self.search_youtube(query, true, fetch_limit).await?;
+                rank_search_results(query, &mut tracks);
+                tracks.truncate(limit);
+                Ok((tracks, "ytmusic"))
+            }
+            _ => {
+                // Default priority: 1) YouTube Music -> 2) YouTube -> 3) SoundCloud.
+                let mut ytm_fallback: Option<Vec<TrackDraft>> = None;
+                if let Ok(mut ytm) = self.search_youtube(query, true, fetch_limit).await
+                    && !ytm.is_empty()
+                {
+                    rank_search_results(query, &mut ytm);
+                    let has_clean = ytm.iter().any(|t| !is_unwanted_variant(query, &t.title));
+                    if has_clean {
+                        ytm.truncate(limit);
+                        return Ok((ytm, "ytmusic"));
+                    }
+                    ytm_fallback = Some(ytm);
+                }
+
+                if let Ok(mut yt) = self.search_youtube(query, false, fetch_limit).await
+                    && !yt.is_empty()
+                {
+                    rank_search_results(query, &mut yt);
+                    let yt_has_clean = yt.iter().any(|t| !is_unwanted_variant(query, &t.title));
+                    if ytm_fallback.is_none() || yt_has_clean {
+                        yt.truncate(limit);
+                        return Ok((yt, "youtube"));
+                    }
+                }
+
+                if let Some(mut ytm) = ytm_fallback {
+                    ytm.truncate(limit);
+                    return Ok((ytm, "ytmusic"));
+                }
+
+                let mut sc = self.search_soundcloud(query, fetch_limit).await?;
+                rank_search_results(query, &mut sc);
+                sc.truncate(limit);
+                Ok((sc, "soundcloud"))
+            }
+        }
+    }
+
+    /// Resolves ranked YouTube candidates for a search query (e.g. Spotify track match)
+    /// preferring **YouTube Music** first and **YouTube** second. Clean original titles always
+    /// rank ahead of remixes/variants, while still allowing official remixes if no non-remix exists.
+    pub async fn search_youtube_match_candidates(
+        &self,
+        search_q: &str,
+        expected_title: &str,
+        expected_artist: &str,
+        expected_duration_ms: i64,
+    ) -> Vec<TrackDraft> {
+        let rank = |mut cands: Vec<TrackDraft>| -> Vec<TrackDraft> {
+            cands.sort_by_key(|c| {
+                let is_clean = !is_unwanted_variant(expected_title, &c.title);
+                let score =
+                    score_track_match(expected_title, expected_artist, expected_duration_ms, c);
+                std::cmp::Reverse((is_clean, score))
+            });
+            cands
+        };
+
+        let mut ytm_fallback: Vec<TrackDraft> = Vec::new();
+        if let Ok(ytm) = self.search_youtube(search_q, true, 6).await
+            && !ytm.is_empty()
+        {
+            let ranked = rank(ytm);
+            if ranked
+                .iter()
+                .any(|c| !is_unwanted_variant(expected_title, &c.title))
+            {
+                return ranked;
+            }
+            ytm_fallback = ranked;
+        }
+        if let Ok(yt) = self.search_youtube(search_q, false, 6).await
+            && !yt.is_empty()
+        {
+            let ranked = rank(yt);
+            if ytm_fallback.is_empty()
+                || ranked
+                    .iter()
+                    .any(|c| !is_unwanted_variant(expected_title, &c.title))
+            {
+                return ranked;
+            }
+        }
+        ytm_fallback
+    }
+
     // ---------- Unified Search-to-Stream Resolver (handles Spotify queries too!) ----------
 
     pub async fn resolve_target(
@@ -2727,27 +2842,22 @@ impl NativeResolver {
             .strip_prefix("ytsearch1:")
             .or_else(|| t.strip_prefix("ytsearch:"))
         {
-            if let Ok(mut candidates) = self.search_youtube(search_q.trim(), true, 6).await {
-                candidates.sort_by_key(|c| {
-                    std::cmp::Reverse(score_track_match(
-                        expected_title,
-                        expected_artist,
-                        expected_duration_ms,
-                        c,
-                    ))
-                });
-                for cand in candidates.into_iter().take(3) {
-                    if is_unwanted_variant(expected_title, &cand.title) {
-                        continue;
-                    }
-                    if let Some(vid) = extract_youtube_video_id(&cand.source_url)
-                        && let Ok(stream) = self.resolve_youtube_stream(&vid).await
-                    {
-                        return Ok(stream.with_match(&cand));
-                    }
+            let candidates = self
+                .search_youtube_match_candidates(
+                    search_q.trim(),
+                    expected_title,
+                    expected_artist,
+                    expected_duration_ms,
+                )
+                .await;
+            for cand in candidates.into_iter().take(3) {
+                if let Some(vid) = extract_youtube_video_id(&cand.source_url)
+                    && let Ok(stream) = self.resolve_youtube_stream(&vid).await
+                {
+                    return Ok(stream.with_match(&cand));
                 }
             }
-            // If YouTube blocks this server IP (LOGIN_REQUIRED / 403), transparently try SoundCloud!
+            // Last resort: if YouTube Music and YouTube both fail, try SoundCloud.
             if let Some(sc_stream) = self
                 .fallback_soundcloud_match(expected_title, expected_artist, expected_duration_ms)
                 .await
@@ -2755,7 +2865,7 @@ impl NativeResolver {
                 return Ok(sc_stream);
             }
             return Err(ApiError::BadRequest(
-                "could not find a matching playable track on YouTube or SoundCloud",
+                "could not find a matching playable track on YouTube Music, YouTube, or SoundCloud",
             ));
         }
 
@@ -3952,38 +4062,228 @@ pub fn draft_from_sc_track(t: &Value) -> Option<TrackDraft> {
     })
 }
 
+fn normalize_music_text(raw: &str) -> String {
+    raw.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'ي' | 'ى' => 'ی',
+            'ك' => 'ک',
+            '\u{200c}' => ' ', // ZWNJ
+            c if c.is_alphanumeric() => c,
+            _ => ' ',
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Returns true if `cand_title` looks like a remix/cover/slowed/live/etc. variant when
 /// `target_title` did NOT ask for that variant.
 pub fn is_unwanted_variant(target_title: &str, cand_title: &str) -> bool {
-    let t = target_title.to_lowercase();
-    let c = cand_title.to_lowercase();
+    let t = normalize_music_text(target_title);
+    let c = normalize_music_text(cand_title);
+    let t_words: HashSet<&str> = t.split_whitespace().collect();
+    let c_words: HashSet<&str> = c.split_whitespace().collect();
+    let user_wants_remix = t.contains("remix")
+        || t.contains("ریمیکس")
+        || t.contains("رمیکس")
+        || t_words.contains("rmx");
+
+    // Multi-word or unmistakable substring markers (English + Persian).
     for bad in [
         "remix",
         "mashup",
+        "mash up",
         "bootleg",
         "sped up",
         "speed up",
         "slowed",
         "reverb",
         "nightcore",
+        "daycore",
+        "anti nightcore",
+        "nightstep",
         "8d audio",
-        "cover",
         "karaoke",
         "instrumental",
+        "bass boost",
         "1 hour",
+        "10 hour",
+        "hour version",
         "reaction",
         "tutorial",
         "acoustic",
-        "live",
-        "flip",
-        "demo",
+        "unplugged",
         "radio edit",
+        "extended mix",
+        "extended version",
+        "club mix",
+        "club edit",
+        "vip mix",
+        "rework",
+        "reimagined",
+        "parody",
+        "type beat",
+        "a cappella",
+        "acapella",
+        "megamix",
+        "medley",
+        "chopped",
+        "screwed",
+        "pitched",
+        "clean version",
+        "censored",
+        "tribute",
+        "tiktok",
+        "lofi",
+        "lo fi",
+        // Persian variant markers
+        "ریمیکس",
+        "رمیکس",
+        "اجرای زنده",
+        "بی کلام",
+        "بیکلام",
+        "کارائوکه",
+        "بیس دار",
+        "بیس بوست",
+        "اسلود",
+        "ریورب",
+        "دی جی",
+        "دیجی",
+        "پادکست",
     ] {
+        if user_wants_remix
+            && matches!(
+                bad,
+                "remix"
+                    | "ریمیکس"
+                    | "رمیکس"
+                    | "radio edit"
+                    | "extended mix"
+                    | "club mix"
+                    | "club edit"
+                    | "vip mix"
+                    | "دی جی"
+                    | "دیجی"
+            )
+        {
+            continue;
+        }
         if c.contains(bad) && !t.contains(bad) {
             return true;
         }
     }
+
+    // Whole-word markers that could otherwise match substrings inside legitimate titles
+    // (e.g. "Alive", "Demons", "Discovery", "Undercover").
+    for bad_word in [
+        "rmx",
+        "mix",
+        "cover",
+        "live",
+        "flip",
+        "demo",
+        "edit",
+        "vip",
+        "dub",
+        "8d",
+        "dj",
+        "loop",
+        "looped",
+        "remake",
+        "piano",
+        "guitar",
+        "violin",
+        "orchestra",
+        "freestyle",
+        "version",
+        "ver",
+        // Persian single-word variant markers
+        "میکس",
+        "کاور",
+        "لایو",
+        "کنسرت",
+        "اسلو",
+        "ورژن",
+        "دنس",
+        "سیستمی",
+        "ماشینی",
+    ] {
+        if user_wants_remix
+            && matches!(
+                bad_word,
+                "rmx" | "mix" | "edit" | "vip" | "dj" | "میکس" | "دنس" | "ورژن"
+            )
+        {
+            continue;
+        }
+        if c_words.contains(bad_word) && !t_words.contains(bad_word) {
+            return true;
+        }
+    }
     false
+}
+
+/// Re-orders search results so clean original songs (without remix/cover/slowed/etc. suffixes)
+/// rank ahead of variants whenever the user's query did not ask for a variant.
+pub fn rank_search_results(query: &str, results: &mut [TrackDraft]) {
+    if results.len() <= 1 {
+        return;
+    }
+    let norm_q = normalize_music_text(query);
+    let q_tokens: HashSet<&str> = norm_q
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 2)
+        .collect();
+    let q_has_parens = query.contains('(') || query.contains('[');
+    let q_wants_variant = is_unwanted_variant("", query);
+
+    let mut indexed: Vec<(usize, i64, TrackDraft)> = results
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(idx, track)| {
+            let mut score = -(idx as i64) * 6;
+            if is_unwanted_variant(query, &track.title) {
+                score -= 200;
+            }
+            let cleaned = clean_youtube_title(&track.title);
+            let norm_clean = normalize_music_text(&cleaned);
+            let norm_combined = normalize_music_text(&format!("{} {}", track.title, track.artist));
+            let c_tokens: HashSet<&str> = norm_combined
+                .split_whitespace()
+                .filter(|w| w.chars().count() >= 2)
+                .collect();
+            let overlap = q_tokens.intersection(&c_tokens).count() as i64;
+            score += overlap * 25;
+
+            if !norm_clean.is_empty()
+                && (norm_clean == norm_q
+                    || (!q_wants_variant
+                        && !norm_q.is_empty()
+                        && norm_q.contains(&norm_clean)
+                        && norm_clean.chars().count() >= 3))
+            {
+                score += 35;
+            }
+            if !q_wants_variant && !q_has_parens && !cleaned.contains('(') && !cleaned.contains('[')
+            {
+                score += 15;
+            }
+            score += match track.source.as_str() {
+                "ytmusic" => 20,
+                "youtube" => 10,
+                _ => 0,
+            };
+            (idx, score, track)
+        })
+        .collect();
+
+    indexed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (slot, (_, _, track)) in results.iter_mut().zip(indexed) {
+        *slot = track;
+    }
 }
 
 /// Muse-style candidate scoring for matching a Spotify track to the best YouTube/YT Music audio.
@@ -3993,24 +4293,19 @@ pub fn score_track_match(
     target_duration_ms: i64,
     cand: &TrackDraft,
 ) -> i64 {
-    let norm = |s: &str| -> String {
-        s.to_lowercase()
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-            .collect()
-    };
     let tokens = |s: &str| -> HashSet<String> {
-        norm(s)
+        normalize_music_text(s)
             .split_whitespace()
-            .filter(|w| w.len() >= 2)
+            .filter(|w| w.chars().count() >= 2)
             .map(String::from)
             .collect()
     };
 
-    let t_title = norm(target_title);
-    let t_artist = norm(target_artist);
-    let c_title = norm(&cand.title);
-    let c_artist = norm(&cand.artist);
+    let t_title = normalize_music_text(target_title);
+    let t_artist = normalize_music_text(target_artist);
+    let c_title = normalize_music_text(&cand.title);
+    let c_clean_title = normalize_music_text(&clean_youtube_title(&cand.title));
+    let c_artist = normalize_music_text(&cand.artist);
 
     let mut score = 0i64;
     let title_tokens = tokens(target_title);
@@ -4023,24 +4318,29 @@ pub fn score_track_match(
     let overlap_artist = artist_tokens.intersection(&cand_artist_tokens).count() as i64;
     score += overlap_artist * 20;
 
-    if !t_title.trim().is_empty() && c_title.contains(t_title.trim()) {
+    if !t_title.is_empty() && c_clean_title == t_title {
+        score += 30;
+    }
+    if !t_title.is_empty() && c_title.contains(&t_title) {
         score += 40;
     }
-    if !t_artist.trim().is_empty() && c_artist.contains(t_artist.trim()) {
+    if !t_artist.is_empty() && c_artist.contains(&t_artist) {
         score += 35;
     }
 
     if cand.source == "ytmusic" {
         score += 25;
+    } else if cand.source == "youtube" {
+        score += 10;
     }
     if c_title.contains("official audio") || c_title.contains("audio") || c_artist.contains("topic")
     {
         score += 20;
     }
 
-    // Penalize unwanted variants (remix, cover, slowed, live, etc.) unless requested.
-    if is_unwanted_variant(&t_title, &c_title) {
-        score -= 85;
+    // Strongly penalize unwanted variants (remix, cover, slowed, live, etc.) unless requested.
+    if is_unwanted_variant(target_title, &cand.title) {
+        score -= 140;
     }
 
     // Duration proximity scoring.
@@ -4868,5 +5168,62 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(temp);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn unwanted_variant_detects_english_and_persian_without_false_positives() {
+        assert!(is_unwanted_variant(
+            "Blinding Lights",
+            "Blinding Lights (DJ Remix)"
+        ));
+        assert!(is_unwanted_variant(
+            "Blinding Lights",
+            "Blinding Lights [Slowed + Reverb]"
+        ));
+        assert!(is_unwanted_variant(
+            "Blinding Lights",
+            "Blinding Lights RMX"
+        ));
+        assert!(is_unwanted_variant("تقدیر", "تقدیر ریمیکس دی جی"));
+        assert!(is_unwanted_variant("تقدیر", "تقدیر بی‌کلام"));
+        assert!(is_unwanted_variant("تقدیر", "تقدیر اجرای زنده"));
+        // Explicit user request for a remix is allowed.
+        assert!(!is_unwanted_variant(
+            "Blinding Lights remix",
+            "Blinding Lights (Remix)"
+        ));
+        assert!(!is_unwanted_variant("تقدیر ریمیکس", "تقدیر ریمیکس"));
+        // Legitimate words containing "live", "demo", "cover" must not be falsely flagged.
+        assert!(!is_unwanted_variant("Stayin Alive", "Stayin' Alive"));
+        assert!(!is_unwanted_variant("Demons", "Imagine Dragons - Demons"));
+        assert!(!is_unwanted_variant("Discovery", "Daft Punk - Discovery"));
+    }
+
+    #[test]
+    fn rank_search_results_prefers_clean_original_over_remix() {
+        let mk = |title: &str, source: &str| TrackDraft {
+            title: title.into(),
+            artist: "Shadmehr".into(),
+            duration_ms: 240_000,
+            source: source.into(),
+            source_url: "https://music.youtube.com/watch?v=abcdefghijk".into(),
+            resolved_query: "https://music.youtube.com/watch?v=abcdefghijk".into(),
+            thumbnail_url: None,
+        };
+        let mut list = vec![
+            mk("Taghdir (DJ X Remix)", "ytmusic"),
+            mk("Taghdir [Slowed + Reverb]", "ytmusic"),
+            mk("Taghdir", "ytmusic"),
+        ];
+        rank_search_results("Shadmehr Taghdir", &mut list);
+        assert_eq!(list[0].title, "Taghdir");
+
+        // When user explicitly asks for remix, remix stays first.
+        let mut remix_list = vec![
+            mk("Taghdir (DJ X Remix)", "ytmusic"),
+            mk("Taghdir", "ytmusic"),
+        ];
+        rank_search_results("Shadmehr Taghdir remix", &mut remix_list);
+        assert_eq!(remix_list[0].title, "Taghdir (DJ X Remix)");
     }
 }

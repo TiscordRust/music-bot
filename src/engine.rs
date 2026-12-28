@@ -3,7 +3,7 @@
 //! proxy, multi-cookie failover pool, and optional yt-dlp + bgutil PO-Token sidecar).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -30,6 +30,7 @@ use crate::{
 const MAX_PLAYLIST_IMPORT: usize = 100;
 const MAX_SEARCH_RESULTS: usize = 10;
 const DEFAULT_CACHE_LIMIT_MB: u64 = 1024;
+const CONTROL_LOCK_TTL_MS: i64 = 120_000;
 const MUSIC_UA: &str = "Mozilla/5.0 (compatible; TiscordMusicBot/0.1)";
 
 pub fn now_ms() -> i64 {
@@ -196,6 +197,14 @@ struct RuntimeCfg {
     proxy_url: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct ActiveController {
+    pub user_id: String,
+    pub username: String,
+    pub since_ms: i64,
+    pub expires_at_ms: i64,
+}
+
 type PushSender = mpsc::UnboundedSender<(String, Value)>;
 
 #[derive(Clone)]
@@ -208,6 +217,7 @@ pub struct BotEngine {
     spotify_token: Arc<Mutex<Option<(String, i64)>>>,
     inflight_downloads: Arc<Mutex<HashSet<String>>>,
     prefetch_workers: Arc<Mutex<HashSet<String>>>,
+    controllers: Arc<Mutex<HashMap<String, ActiveController>>>,
     /// Channel sending `(guild_id, state_json)` to the outbound Tiscord WS bridge.
     push_tx: Arc<RwLock<Option<PushSender>>>,
 }
@@ -241,6 +251,7 @@ impl BotEngine {
             spotify_token: Arc::new(Mutex::new(None)),
             inflight_downloads: Arc::new(Mutex::new(HashSet::new())),
             prefetch_workers: Arc::new(Mutex::new(HashSet::new())),
+            controllers: Arc::new(Mutex::new(HashMap::new())),
             push_tx: Arc::new(RwLock::new(None)),
         };
         engine.reload_config().await?;
@@ -638,23 +649,11 @@ impl BotEngine {
                     thumbnail_url: None,
                 }],
             )),
-            ClassifiedInput::Search { query, source } => match source.as_str() {
-                "soundcloud" => self
-                    .resolver
-                    .search_soundcloud(&query, 5)
-                    .await
-                    .map(|trs| ("soundcloud", trs)),
-                "youtube" => self
-                    .resolver
-                    .search_youtube(&query, false, 5)
-                    .await
-                    .map(|trs| ("youtube", trs)),
-                _ => self
-                    .resolver
-                    .search_youtube(&query, true, 5)
-                    .await
-                    .map(|trs| ("ytmusic", trs)),
-            },
+            ClassifiedInput::Search { query, source } => self
+                .resolver
+                .search_with_priority(&query, &source, 5)
+                .await
+                .map(|(trs, used)| (used, trs)),
         };
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         match res {
@@ -776,20 +775,57 @@ impl BotEngine {
             key: key.clone(),
         };
 
-        // Prefer optional yt-dlp + bgutil sidecar when configured for YouTube URLs.
-        if let Some(vid) = extract_youtube_video_id(target)
-            && let Some(sidecar_res) = self
+        // Prefer optional yt-dlp + bgutil sidecar when configured for YouTube URLs
+        // and for Spotify→YouTube search targets (YT Music → YouTube priority).
+        if let Some(vid) = extract_youtube_video_id(target) {
+            if let Some(sidecar_res) = self
                 .resolver
                 .download_youtube_via_sidecar(&vid, &self.cache_dir, &key)
                 .await
-        {
-            match sidecar_res {
-                Ok((p, r)) => {
-                    self.evict_lru_cache().await;
-                    return Ok((p, Some(r)));
+            {
+                match sidecar_res {
+                    Ok((p, r)) => {
+                        self.evict_lru_cache().await;
+                        return Ok((p, Some(r)));
+                    }
+                    Err(e) => {
+                        tracing::warn!(video_id = %vid, err = %e.message(), "yt-dlp sidecar failed, falling back to native resolver");
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!(video_id = %vid, err = %e.message(), "yt-dlp sidecar failed, falling back to native resolver");
+            }
+        } else if let Some(search_q) = target
+            .trim()
+            .strip_prefix("ytsearch1:")
+            .or_else(|| target.trim().strip_prefix("ytsearch:"))
+            && self.resolver.sidecar_info()["configured"]
+                .as_bool()
+                .unwrap_or(false)
+        {
+            let candidates = self
+                .resolver
+                .search_youtube_match_candidates(
+                    search_q.trim(),
+                    expected_title,
+                    expected_artist,
+                    expected_duration_ms,
+                )
+                .await;
+            for cand in candidates.into_iter().take(3) {
+                if let Some(vid) = extract_youtube_video_id(&cand.source_url)
+                    && let Some(sidecar_res) = self
+                        .resolver
+                        .download_youtube_via_sidecar(&vid, &self.cache_dir, &key)
+                        .await
+                {
+                    match sidecar_res {
+                        Ok((p, r)) => {
+                            self.evict_lru_cache().await;
+                            return Ok((p, Some(r.with_match(&cand))));
+                        }
+                        Err(e) => {
+                            tracing::warn!(video_id = %vid, err = %e.message(), "yt-dlp sidecar failed for search match");
+                        }
+                    }
                 }
             }
         }
@@ -1034,6 +1070,13 @@ impl BotEngine {
             .max(1.0) as usize;
         let now_m = now_ms();
         let pos = effective_position_ms(&st, now_m);
+        let controller_json = self.active_controller(guild_id).await.map(|c| {
+            json!({
+                "user_id": c.user_id,
+                "username": c.username,
+                "remaining_ms": (c.expires_at_ms - now_m).max(0),
+            })
+        });
         let decorate = |t: &QueueTrack| -> Value {
             let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
             if let Some(obj) = v.as_object_mut() {
@@ -1081,6 +1124,7 @@ impl BotEngine {
                 "vote_skips": vote_skips,
                 "vote_skip_needed": vote_skip_needed,
                 "listeners": listeners,
+                "controller": controller_json,
             },
             "queue": queue,
             "playlists": playlists,
@@ -1128,12 +1172,133 @@ impl BotEngine {
         Ok(path)
     }
 
+    async fn active_controller(&self, guild_id: &str) -> Option<ActiveController> {
+        let now_m = now_ms();
+        let mut guard = self.controllers.lock().await;
+        if let Some(c) = guard.get(guild_id) {
+            if c.expires_at_ms > now_m {
+                return Some(c.clone());
+            }
+            guard.remove(guild_id);
+        }
+        None
+    }
+
+    async fn claim_or_verify_controller(
+        &self,
+        guild_id: &str,
+        actor: &ActorInfo,
+        role: MusicRole,
+    ) -> ApiResult<()> {
+        if !role.is_dj() || actor.id.trim().is_empty() {
+            return Ok(());
+        }
+        let now_m = now_ms();
+        let mut guard = self.controllers.lock().await;
+        if let Some(cur) = guard.get(guild_id)
+            && cur.expires_at_ms > now_m
+            && cur.user_id != actor.id
+        {
+            return Err(ApiError::BadRequestMsg(format!(
+                "{} is currently controlling the music player",
+                cur.username
+            )));
+        }
+        let since_ms = guard
+            .get(guild_id)
+            .filter(|c| c.user_id == actor.id && c.expires_at_ms > now_m)
+            .map(|c| c.since_ms)
+            .unwrap_or(now_m);
+        let name = if actor.username.trim().is_empty() {
+            "DJ".to_string()
+        } else {
+            actor.username.clone()
+        };
+        guard.insert(
+            guild_id.to_string(),
+            ActiveController {
+                user_id: actor.id.clone(),
+                username: name,
+                since_ms,
+                expires_at_ms: now_m + CONTROL_LOCK_TTL_MS,
+            },
+        );
+        Ok(())
+    }
+
+    async fn release_controller(
+        &self,
+        guild_id: &str,
+        actor: &ActorInfo,
+        role: MusicRole,
+    ) -> ApiResult<()> {
+        let mut guard = self.controllers.lock().await;
+        if let Some(cur) = guard.get(guild_id) {
+            if cur.user_id != actor.id && role != MusicRole::Admin {
+                return Err(ApiError::BadRequestMsg(format!(
+                    "only {} or a server admin can release DJ control",
+                    cur.username
+                )));
+            }
+            guard.remove(guild_id);
+        }
+        Ok(())
+    }
+
+    async fn take_controller(
+        &self,
+        guild_id: &str,
+        actor: &ActorInfo,
+        role: MusicRole,
+    ) -> ApiResult<()> {
+        if !role.is_dj() {
+            return Err(ApiError::Forbidden("DJ role required to take control"));
+        }
+        if actor.id.trim().is_empty() {
+            return Err(ApiError::BadRequest("missing actor id"));
+        }
+        let now_m = now_ms();
+        let mut guard = self.controllers.lock().await;
+        if role != MusicRole::Admin
+            && let Some(cur) = guard.get(guild_id)
+            && cur.expires_at_ms > now_m
+            && cur.user_id != actor.id
+        {
+            return Err(ApiError::BadRequestMsg(format!(
+                "{} is currently controlling the music player",
+                cur.username
+            )));
+        }
+        let name = if actor.username.trim().is_empty() {
+            "DJ".to_string()
+        } else {
+            actor.username.clone()
+        };
+        guard.insert(
+            guild_id.to_string(),
+            ActiveController {
+                user_id: actor.id.clone(),
+                username: name,
+                since_ms: now_m,
+                expires_at_ms: now_m + CONTROL_LOCK_TTL_MS,
+            },
+        );
+        Ok(())
+    }
+
     async fn mark_track_ready(
         &self,
         track_id: &str,
         path: &Path,
         resolved: Option<&ResolvedStream>,
     ) {
+        let prev_status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM music_queue WHERE id = ?")
+                .bind(track_id)
+                .fetch_optional(&self.db)
+                .await
+                .ok()
+                .flatten();
         let filename = path
             .file_name()
             .and_then(|f| f.to_str())
@@ -1177,6 +1342,19 @@ impl BotEngine {
                 "UPDATE music_queue SET status = 'ready', cached_file = ?, error_message = NULL WHERE id = ?",
             )
             .bind(filename)
+            .bind(track_id)
+            .execute(&self.db)
+            .await;
+        }
+        // Reset playback clock when the active track finishes downloading so download time
+        // does not cause clients to skip ahead past 0:00.
+        if prev_status.as_deref() != Some("ready") {
+            let _ = sqlx::query(
+                "UPDATE music_settings SET started_at_ms = ?, updated_at = ?
+                 WHERE current_track_id = ? AND is_playing = 1 AND position_ms = 0",
+            )
+            .bind(now_ms())
+            .bind(now())
             .bind(track_id)
             .execute(&self.db)
             .await;
@@ -1496,33 +1674,10 @@ impl BotEngine {
                         "source": "url"
                     })),
                     ClassifiedInput::Search { query, source } => {
-                        let (tracks, used) = match source.as_str() {
-                            "soundcloud" => (
-                                self.resolver
-                                    .search_soundcloud(&query, MAX_SEARCH_RESULTS)
-                                    .await?,
-                                "soundcloud",
-                            ),
-                            "youtube" => (
-                                self.resolver
-                                    .search_youtube(&query, false, MAX_SEARCH_RESULTS)
-                                    .await?,
-                                "youtube",
-                            ),
-                            _ => match self
-                                .resolver
-                                .search_youtube(&query, true, MAX_SEARCH_RESULTS)
-                                .await
-                            {
-                                Ok(t) if !t.is_empty() => (t, "ytmusic"),
-                                _ => (
-                                    self.resolver
-                                        .search_soundcloud(&query, MAX_SEARCH_RESULTS)
-                                        .await?,
-                                    "soundcloud",
-                                ),
-                            },
-                        };
+                        let (tracks, used) = self
+                            .resolver
+                            .search_with_priority(&query, &source, MAX_SEARCH_RESULTS)
+                            .await?;
                         Ok(json!({ "results": tracks, "playlist_name": null, "source": used }))
                     }
                 }
@@ -1537,6 +1692,8 @@ impl BotEngine {
                 Ok(json!({ "artists": artists }))
             }
             "artist_radio" => {
+                self.claim_or_verify_controller(guild_id, &actor, role)
+                    .await?;
                 let artists: Vec<ArtistProfile> =
                     serde_json::from_value(payload["artists"].clone())
                         .map_err(|_| ApiError::BadRequest("invalid artists list"))?;
@@ -1566,6 +1723,8 @@ impl BotEngine {
                 Ok(res)
             }
             "enqueue" => {
+                self.claim_or_verify_controller(guild_id, &actor, role)
+                    .await?;
                 let mut tracks_to_add = Vec::new();
                 let mut pl_name: Option<String> = None;
                 if let Some(arr) = payload["tracks"].as_array()
@@ -1614,15 +1773,11 @@ impl BotEngine {
                             });
                         }
                         ClassifiedInput::Search { query, source } => {
-                            let trs = match source.as_str() {
-                                "soundcloud" => self.resolver.search_soundcloud(&query, 1).await?,
-                                "youtube" => self.resolver.search_youtube(&query, false, 1).await?,
-                                _ => match self.resolver.search_youtube(&query, true, 1).await {
-                                    Ok(t) if !t.is_empty() => t,
-                                    _ => self.resolver.search_soundcloud(&query, 1).await?,
-                                },
-                            };
-                            tracks_to_add = trs;
+                            let (trs, _) = self
+                                .resolver
+                                .search_with_priority(&query, &source, 6)
+                                .await?;
+                            tracks_to_add = trs.into_iter().take(1).collect();
                         }
                     }
                 }
@@ -1643,6 +1798,8 @@ impl BotEngine {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to clear the queue"));
                 }
+                self.claim_or_verify_controller(guild_id, &actor, role)
+                    .await?;
                 sqlx::query("DELETE FROM music_queue WHERE guild_id = ?")
                     .bind(guild_id)
                     .execute(&self.db)
@@ -1675,6 +1832,10 @@ impl BotEngine {
                         "only the requester or a DJ can remove this track",
                     ));
                 }
+                if role.is_dj() {
+                    self.claim_or_verify_controller(guild_id, &actor, role)
+                        .await?;
+                }
                 let st = self.ensure_settings(guild_id).await?;
                 if st.current_track_id.as_deref() == Some(tid) {
                     self.advance_track(guild_id, true).await?;
@@ -1694,6 +1855,8 @@ impl BotEngine {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to reorder the queue"));
                 }
+                self.claim_or_verify_controller(guild_id, &actor, role)
+                    .await?;
                 let tid = payload["track_id"]
                     .as_str()
                     .ok_or(ApiError::BadRequest("missing track_id"))?;
@@ -1735,6 +1898,8 @@ impl BotEngine {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to delete playlists"));
                 }
+                self.claim_or_verify_controller(guild_id, &actor, role)
+                    .await?;
                 let pid = payload["playlist_id"]
                     .as_str()
                     .ok_or(ApiError::BadRequest("missing playlist_id"))?;
@@ -1748,6 +1913,8 @@ impl BotEngine {
                     .await
             }
             "queue_playlist" => {
+                self.claim_or_verify_controller(guild_id, &actor, role)
+                    .await?;
                 let pid = payload["playlist_id"]
                     .as_str()
                     .ok_or(ApiError::BadRequest("missing playlist_id"))?;
@@ -1894,7 +2061,21 @@ impl BotEngine {
         let st = self.ensure_settings(guild_id).await?;
         let now_m = now_ms();
         let action = b["action"].as_str().unwrap_or("");
+        if !matches!(
+            action,
+            "vote_skip" | "ended" | "release_control" | "take_control"
+        ) && role.is_dj()
+        {
+            self.claim_or_verify_controller(guild_id, actor, role)
+                .await?;
+        }
         match action {
+            "release_control" => {
+                self.release_controller(guild_id, actor, role).await?;
+            }
+            "take_control" => {
+                self.take_controller(guild_id, actor, role).await?;
+            }
             "vote_skip" => {
                 if st.current_track_id.is_none() {
                     return Err(ApiError::BadRequest("nothing is playing"));
@@ -2197,6 +2378,8 @@ impl BotEngine {
                 "Manage Server permission required to change Music Bot settings",
             ));
         }
+        self.claim_or_verify_controller(guild_id, actor, role)
+            .await?;
         let st = self.ensure_settings(guild_id).await?;
         let dj_role_id = if let Some(val) = b.get("dj_role_id") {
             val.as_str()
@@ -2746,5 +2929,80 @@ mod tests {
                 source: "soundcloud".into(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn dj_control_lock_blocks_other_djs_until_released_or_admin_takeover() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("tiscord-lock-test-{}", new_id()));
+        let cfg = BotConfig {
+            bind: "127.0.0.1:0".into(),
+            admin_password: Some("secret".into()),
+            tiscord_url: "https://example.invalid".into(),
+            bot_token: String::new(),
+            data_dir: dir.display().to_string(),
+            database_url: "sqlite::memory:".into(),
+            cache_dir: dir.join("cache").display().to_string(),
+            cache_limit_mb: 128,
+        };
+        let eng = BotEngine::new(db, &cfg).await.unwrap();
+        let dj_a = ActorInfo {
+            id: "dj-a".into(),
+            username: "Alice".into(),
+            role: "dj".into(),
+            listeners: 2,
+        };
+        let dj_b = ActorInfo {
+            id: "dj-b".into(),
+            username: "Bob".into(),
+            role: "dj".into(),
+            listeners: 2,
+        };
+        let admin = ActorInfo {
+            id: "admin-1".into(),
+            username: "Owner".into(),
+            role: "admin".into(),
+            listeners: 2,
+        };
+
+        eng.claim_or_verify_controller("g1", &dj_a, MusicRole::Dj)
+            .await
+            .unwrap();
+        let err = eng
+            .claim_or_verify_controller("g1", &dj_b, MusicRole::Dj)
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("Alice"));
+
+        // Same DJ can continue controlling.
+        eng.claim_or_verify_controller("g1", &dj_a, MusicRole::Dj)
+            .await
+            .unwrap();
+
+        // Non-admin DJ cannot release Alice's lock.
+        assert!(
+            eng.release_controller("g1", &dj_b, MusicRole::Dj)
+                .await
+                .is_err()
+        );
+
+        // Admin can take over control cleanly.
+        eng.take_controller("g1", &admin, MusicRole::Admin)
+            .await
+            .unwrap();
+        let cur = eng.active_controller("g1").await.unwrap();
+        assert_eq!(cur.user_id, "admin-1");
+
+        // Admin releases control, now Bob can acquire it.
+        eng.release_controller("g1", &admin, MusicRole::Admin)
+            .await
+            .unwrap();
+        eng.claim_or_verify_controller("g1", &dj_b, MusicRole::Dj)
+            .await
+            .unwrap();
+        assert_eq!(eng.active_controller("g1").await.unwrap().user_id, "dj-b");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
