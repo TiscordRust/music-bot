@@ -7,7 +7,7 @@ mod media_resolver;
 mod unfurl;
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -56,7 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg: cfg.clone(),
         engine: eng,
         bridge: bridge_handle,
-        sessions: Arc::new(RwLock::new(HashSet::new())),
+        sessions: Arc::new(RwLock::new(HashMap::new())),
+        login_failures: Arc::new(RwLock::new(Vec::new())),
     };
 
     let app = admin::routes()

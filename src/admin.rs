@@ -1,7 +1,7 @@
 //! Standalone Web Admin Console for `tiscord-music-bot`.
-//! Protected by `MUSIC_BOT_ADMIN_PASSWORD` (constant-time check + in-memory session tokens).
+//! Protected by `MUSIC_BOT_ADMIN_PASSWORD` (constant-time check + expiring in-memory session tokens).
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -18,18 +18,23 @@ use tokio::sync::RwLock;
 use crate::{
     bridge::BridgeHandle,
     config::BotConfig,
-    engine::BotEngine,
+    engine::{ActorInfo, BotEngine, MusicRole},
     error::{ApiError, ApiResult},
     media_resolver::{normalize_cookie_input, normalize_sidecar_url, validate_proxy_url},
-    new_id,
+    new_id, now,
 };
+
+const SESSION_TTL_SECS: i64 = 86_400;
+const LOGIN_WINDOW_SECS: i64 = 60;
+const MAX_LOGIN_FAILURES: usize = 10;
 
 #[derive(Clone)]
 pub struct AdminState {
     pub cfg: BotConfig,
     pub engine: BotEngine,
     pub bridge: BridgeHandle,
-    pub sessions: Arc<RwLock<HashSet<String>>>,
+    pub sessions: Arc<RwLock<HashMap<String, i64>>>,
+    pub login_failures: Arc<RwLock<Vec<i64>>>,
 }
 
 pub struct AdminAuth;
@@ -52,10 +57,15 @@ impl FromRequestParts<AdminState> for AdminAuth {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or(ApiError::Unauthorized)?;
-        if state.sessions.read().await.contains(tok) {
-            Ok(AdminAuth)
-        } else {
-            Err(ApiError::Unauthorized)
+        let ts = now();
+        let expiry = state.sessions.read().await.get(tok).copied();
+        match expiry {
+            Some(exp) if exp > ts => Ok(AdminAuth),
+            Some(_) => {
+                state.sessions.write().await.remove(tok);
+                Err(ApiError::Unauthorized)
+            }
+            None => Err(ApiError::Unauthorized),
         }
     }
 }
@@ -78,12 +88,18 @@ pub fn routes() -> Router<AdminState> {
         .route("/api/admin/cookies", post(add_cookie))
         .route("/api/admin/cookies/upload", post(upload_cookie))
         .route("/api/admin/cookies", delete(clear_cookies))
+        .route(
+            "/api/admin/cookies/reset-all-health",
+            post(reset_all_cookie_health),
+        )
         .route("/api/admin/cookies/{id}", delete(remove_cookie))
         .route("/api/admin/cookies/{id}/move", post(move_cookie))
         .route(
             "/api/admin/cookies/{id}/reset-health",
             post(reset_cookie_health),
         )
+        .route("/api/admin/guilds/{guild_id}", get(guild_detail))
+        .route("/api/admin/guilds/{guild_id}/control", post(guild_control))
         .route("/api/admin/sidecar", delete(clear_sidecar))
         .route("/api/admin/sidecar/test", post(test_sidecar))
         .route("/api/admin/youtube/debug", post(debug_youtube))
@@ -153,8 +169,19 @@ async fn login(State(s): State<AdminState>, Json(b): Json<LoginBody>) -> ApiResu
     let Some(ref expected) = s.cfg.admin_password else {
         return Ok(Json(json!({ "token": "open", "password_required": false })));
     };
+    let ts = now();
+    {
+        let mut failures = s.login_failures.write().await;
+        failures.retain(|&t| ts - t < LOGIN_WINDOW_SECS);
+        if failures.len() >= MAX_LOGIN_FAILURES {
+            return Err(ApiError::TooManyRequests(
+                "too many failed login attempts; please wait a minute",
+            ));
+        }
+    }
     let ok = expected.as_bytes().ct_eq(b.password.as_bytes()).unwrap_u8() == 1;
     if !ok {
+        s.login_failures.write().await.push(ts);
         return Err(ApiError::Unauthorized);
     }
     let tok = format!(
@@ -162,7 +189,11 @@ async fn login(State(s): State<AdminState>, Json(b): Json<LoginBody>) -> ApiResu
         new_id().replace('-', ""),
         new_id().replace('-', "")
     );
-    s.sessions.write().await.insert(tok.clone());
+    {
+        let mut sessions = s.sessions.write().await;
+        sessions.retain(|_, exp| *exp > ts);
+        sessions.insert(tok.clone(), ts + SESSION_TTL_SECS);
+    }
     Ok(Json(json!({ "token": tok, "password_required": true })))
 }
 
@@ -214,11 +245,15 @@ struct ConfigUpdate {
     proxy_url: Option<String>,
     spotify_client_id: Option<String>,
     spotify_client_secret: Option<String>,
+    #[serde(default)]
+    clear_spotify_secret: bool,
     soundcloud_client_id: Option<String>,
     invidious_instances: Option<String>,
     piped_instances: Option<String>,
     ytdlp_sidecar_url: Option<String>,
     ytdlp_sidecar_token: Option<String>,
+    #[serde(default)]
+    clear_sidecar_token: bool,
     cache_limit_mb: Option<u64>,
 }
 
@@ -242,7 +277,11 @@ async fn update_config(
                 .await?;
         }
     }
-    if let Some(v) = b.spotify_client_secret
+    if b.clear_spotify_secret {
+        s.engine
+            .delete_config_value("SPOTIFY_CLIENT_SECRET")
+            .await?;
+    } else if let Some(v) = b.spotify_client_secret
         && !v.trim().is_empty()
     {
         s.engine
@@ -284,7 +323,9 @@ async fn update_config(
             .set_config_value("YTDLP_SIDECAR_URL", &norm)
             .await?;
     }
-    if let Some(v) = b.ytdlp_sidecar_token
+    if b.clear_sidecar_token {
+        s.engine.delete_config_value("YTDLP_SIDECAR_TOKEN").await?;
+    } else if let Some(v) = b.ytdlp_sidecar_token
         && !v.trim().is_empty()
     {
         s.engine
@@ -442,6 +483,60 @@ async fn reset_cookie_health(
 ) -> ApiResult<Json<Value>> {
     s.engine.reset_cookie_health(&id);
     overview(State(s), AdminAuth).await
+}
+
+async fn reset_all_cookie_health(
+    State(s): State<AdminState>,
+    _auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
+    s.engine.reset_all_cookie_health();
+    overview(State(s), AdminAuth).await
+}
+
+async fn guild_detail(
+    State(s): State<AdminState>,
+    _auth: AdminAuth,
+    Path(guild_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let state = s
+        .engine
+        .build_state_payload(&guild_id, Some(MusicRole::Admin), 1)
+        .await?;
+    Ok(Json(state))
+}
+
+#[derive(Deserialize)]
+struct GuildControlBody {
+    #[serde(default = "default_control_op")]
+    op: String,
+    #[serde(default)]
+    payload: Value,
+}
+
+fn default_control_op() -> String {
+    "control".into()
+}
+
+async fn guild_control(
+    State(s): State<AdminState>,
+    _auth: AdminAuth,
+    Path(guild_id): Path<String>,
+    Json(b): Json<GuildControlBody>,
+) -> ApiResult<Json<Value>> {
+    let op = match b.op.as_str() {
+        "control" | "clear_queue" | "remove_track" | "move_track" | "update_settings" => {
+            b.op.as_str()
+        }
+        _ => return Err(ApiError::BadRequest("unsupported guild control op")),
+    };
+    let actor = ActorInfo {
+        id: "admin-console".into(),
+        username: "Admin Console".into(),
+        role: "admin".into(),
+        listeners: 1,
+    };
+    let res = s.engine.handle_rpc(op, &guild_id, actor, b.payload).await?;
+    Ok(Json(res))
 }
 
 async fn clear_sidecar(State(s): State<AdminState>, _auth: AdminAuth) -> ApiResult<Json<Value>> {

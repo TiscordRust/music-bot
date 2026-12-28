@@ -999,6 +999,13 @@ impl NativeResolver {
             .remove(id);
     }
 
+    pub fn reset_all_cookie_health(&self) {
+        self.cookie_health
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     fn mark_cookie_ok(&self, id: &str) {
         let mut map = self
             .cookie_health

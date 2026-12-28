@@ -16,6 +16,7 @@ pub enum ApiError {
     NotFound,
     #[allow(dead_code)]
     Conflict(&'static str),
+    TooManyRequests(&'static str),
     #[allow(dead_code)]
     ServiceUnavailable(&'static str),
     Internal(String),
@@ -29,6 +30,7 @@ impl ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -39,6 +41,7 @@ impl ApiError {
             Self::BadRequest(m)
             | Self::Forbidden(m)
             | Self::Conflict(m)
+            | Self::TooManyRequests(m)
             | Self::ServiceUnavailable(m) => (*m).to_string(),
             Self::BadRequestMsg(m) | Self::Internal(m) => m.clone(),
             Self::Unauthorized => "unauthorized".to_string(),

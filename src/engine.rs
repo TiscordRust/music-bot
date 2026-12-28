@@ -352,7 +352,11 @@ impl BotEngine {
         let cache_mb = self
             .get_config_value(
                 "MUSIC_BOT_CACHE_LIMIT_MB",
-                &["MUSIC_BOT_CACHE_LIMIT_MB", "TISCORD_MUSIC_CACHE_LIMIT_MB"],
+                &[
+                    "MUSIC_BOT_CACHE_MAX_MB",
+                    "MUSIC_BOT_CACHE_LIMIT_MB",
+                    "TISCORD_MUSIC_CACHE_LIMIT_MB",
+                ],
             )
             .await
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -402,7 +406,7 @@ impl BotEngine {
             .clone();
         let (inv, piped) = self.resolver.fallback_lists();
         EngineStatus {
-            engine: "tiscord-music-bot/0.1.0".to_string(),
+            engine: concat!("tiscord-music-bot/", env!("CARGO_PKG_VERSION")).to_string(),
             native_rust: true,
             youtube_innertube: true,
             youtube_cookie_configured: self.resolver.has_yt_cookie(),
@@ -460,9 +464,11 @@ impl BotEngine {
                 }
             }
         }
-        let _ = sqlx::query("UPDATE music_queue SET cached_file = NULL WHERE status = 'ready'")
-            .execute(&self.db)
-            .await;
+        let _ = sqlx::query(
+            "UPDATE music_queue SET cached_file = NULL WHERE status IN ('ready', 'playing')",
+        )
+        .execute(&self.db)
+        .await;
         (removed, freed)
     }
 
@@ -476,6 +482,10 @@ impl BotEngine {
 
     pub fn reset_cookie_health(&self, id: &str) {
         self.resolver.reset_cookie_health(id);
+    }
+
+    pub fn reset_all_cookie_health(&self) {
+        self.resolver.reset_all_cookie_health();
     }
 
     pub fn proxy_info(&self) -> ProxyInfo {

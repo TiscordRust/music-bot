@@ -25,7 +25,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY --from=builder /app/target/release/tiscord-music-bot /usr/local/bin/tiscord-music-bot
-COPY admin ./admin
 
 RUN mkdir -p /data && chown -R bot:bot /data /app
 USER bot
