@@ -1,7 +1,10 @@
+FROM denoland/deno:bin AS deno-bin
 FROM python:3.12-slim
 
+COPY --from=deno-bin /deno /usr/local/bin/deno
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends nodejs ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir --upgrade "yt-dlp[default]" "bgutil-ytdlp-pot-provider"
 
@@ -14,6 +17,7 @@ USER sidecar
 ENV BIND_HOST=127.0.0.1
 ENV PORT=4420
 ENV POT_PROVIDER_URL=http://127.0.0.1:4416
+ENV DENO_NO_UPDATE_CHECK=1
 
 EXPOSE 4420
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

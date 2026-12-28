@@ -124,6 +124,7 @@ class SidecarHandler(BaseHTTPRequestHandler):
             {
                 "ok": True,
                 "yt_dlp": detect_ytdlp_version(),
+                "deno": bool(shutil.which("deno")),
                 "node": bool(shutil.which("node")),
                 "pot_provider_url": POT_PROVIDER_URL,
                 "pot_ok": pot_ok,
@@ -175,7 +176,6 @@ class SidecarHandler(BaseHTTPRequestHandler):
                 "yt-dlp",
                 "--no-playlist",
                 "--no-progress",
-                "--no-warnings",
                 "--no-part",
                 "--max-filesize",
                 "60M",
@@ -186,7 +186,9 @@ class SidecarHandler(BaseHTTPRequestHandler):
                 "-o",
                 out_tpl,
             ]
-            if shutil.which("node"):
+            if shutil.which("deno"):
+                cmd.extend(["--js-runtimes", "deno"])
+            elif shutil.which("node"):
                 cmd.extend(["--js-runtimes", "node"])
             if pot_url:
                 cmd.extend(["--extractor-args", f"youtubepot-bgutilhttp:base_url={pot_url}"])
@@ -220,7 +222,12 @@ class SidecarHandler(BaseHTTPRequestHandler):
 
             if proc.returncode != 0:
                 err_txt = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
-                err_short = err_txt.splitlines()[-1][:280] if err_txt else "yt-dlp failed"
+                lines = [ln.strip() for ln in err_txt.splitlines() if ln.strip()]
+                err_line = next(
+                    (ln for ln in reversed(lines) if ln.startswith("ERROR:")),
+                    lines[-1] if lines else "yt-dlp failed",
+                )
+                err_short = err_line[:280]
                 ck_err = is_cookie_error(err_txt)
                 status = 429 if "429" in err_txt.lower() else (403 if ck_err else 502)
                 self._send_json(status, {"error": err_short, "cookie_error": ck_err})
