@@ -100,9 +100,26 @@ pub struct MusicSettings {
 }
 
 #[derive(Clone, Debug, sqlx::FromRow, Serialize)]
+pub struct ChannelPlaybackState {
+    pub guild_id: String,
+    pub channel_id: String,
+    pub repeat_mode: String,
+    pub volume: i64,
+    pub current_track_id: Option<String>,
+    pub is_playing: i64,
+    pub position_ms: i64,
+    pub started_at_ms: Option<i64>,
+    pub vote_skips_json: String,
+    pub history_json: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, sqlx::FromRow, Serialize)]
 pub struct QueueTrack {
     pub id: String,
     pub guild_id: String,
+    #[serde(default)]
+    pub channel_id: String,
     pub position: i64,
     pub title: String,
     pub artist: String,
@@ -187,6 +204,8 @@ pub struct ActorInfo {
     pub role: String,
     #[serde(default)]
     pub listeners: usize,
+    #[serde(default)]
+    pub channel_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -205,7 +224,7 @@ pub struct ActiveController {
     pub expires_at_ms: i64,
 }
 
-type PushSender = mpsc::UnboundedSender<(String, Value)>;
+type PushSender = mpsc::UnboundedSender<(String, Option<String>, Value)>;
 
 #[derive(Clone)]
 pub struct BotEngine {
@@ -216,9 +235,9 @@ pub struct BotEngine {
     http: Arc<std::sync::RwLock<Client>>,
     spotify_token: Arc<Mutex<Option<(String, i64)>>>,
     inflight_downloads: Arc<Mutex<HashSet<String>>>,
-    prefetch_workers: Arc<Mutex<HashSet<String>>>,
-    controllers: Arc<Mutex<HashMap<String, ActiveController>>>,
-    /// Channel sending `(guild_id, state_json)` to the outbound Tiscord WS bridge.
+    prefetch_workers: Arc<Mutex<HashSet<(String, String)>>>,
+    controllers: Arc<Mutex<HashMap<(String, String), ActiveController>>>,
+    /// Channel sending `(guild_id, channel_id, state_json)` to the outbound Tiscord WS bridge.
     push_tx: Arc<RwLock<Option<PushSender>>>,
 }
 
@@ -258,7 +277,10 @@ impl BotEngine {
         Ok(engine)
     }
 
-    pub async fn set_push_sender(&self, tx: mpsc::UnboundedSender<(String, Value)>) {
+    pub async fn set_push_sender(
+        &self,
+        tx: mpsc::UnboundedSender<(String, Option<String>, Value)>,
+    ) {
         *self.push_tx.write().await = Some(tx);
     }
 
@@ -1008,11 +1030,53 @@ impl BotEngine {
         Ok(st)
     }
 
-    pub async fn load_queue(&self, guild_id: &str) -> ApiResult<Vec<QueueTrack>> {
-        let rows: Vec<QueueTrack> = sqlx::query_as(
-            "SELECT * FROM music_queue WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
+    pub async fn ensure_channel_state(
+        &self,
+        guild_id: &str,
+        channel_id: &str,
+    ) -> ApiResult<ChannelPlaybackState> {
+        let st = self.ensure_settings(guild_id).await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO music_channel_state (guild_id, channel_id, repeat_mode, volume, updated_at)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(guild_id)
+        .bind(channel_id)
+        .bind(&st.repeat_mode)
+        .bind(st.volume)
+        .bind(now())
+        .execute(&self.db)
+        .await?;
+        let ch: ChannelPlaybackState = sqlx::query_as(
+            "SELECT * FROM music_channel_state WHERE guild_id = ? AND channel_id = ?",
+        )
+        .bind(guild_id)
+        .bind(channel_id)
+        .fetch_one(&self.db)
+        .await?;
+        Ok(ch)
+    }
+
+    pub async fn primary_channel_id(&self, guild_id: &str) -> Option<String> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT channel_id FROM music_channel_state
+             WHERE guild_id = ?
+             ORDER BY is_playing DESC, (current_track_id IS NOT NULL) DESC, updated_at DESC
+             LIMIT 1",
+        )
+        .bind(guild_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub async fn load_queue(&self, guild_id: &str, channel_id: &str) -> ApiResult<Vec<QueueTrack>> {
+        let rows: Vec<QueueTrack> = sqlx::query_as(
+            "SELECT * FROM music_queue WHERE guild_id = ? AND channel_id = ? ORDER BY position ASC, created_at ASC",
+        )
+        .bind(guild_id)
+        .bind(channel_id)
         .fetch_all(&self.db)
         .await?;
         Ok(rows)
@@ -1059,24 +1123,16 @@ impl BotEngine {
     pub async fn build_state_payload(
         &self,
         guild_id: &str,
+        channel_id: Option<&str>,
         my_role: Option<MusicRole>,
         listeners: usize,
     ) -> ApiResult<Value> {
         let st = self.ensure_settings(guild_id).await?;
-        let queue_raw = self.load_queue(guild_id).await?;
-        let vote_skips = parse_string_vec(&st.vote_skips_json);
-        let vote_skip_needed = ((listeners.max(1) as f64) * (st.vote_skip_ratio as f64 / 100.0))
-            .ceil()
-            .max(1.0) as usize;
         let now_m = now_ms();
-        let pos = effective_position_ms(&st, now_m);
-        let controller_json = self.active_controller(guild_id).await.map(|c| {
-            json!({
-                "user_id": c.user_id,
-                "username": c.username,
-                "remaining_ms": (c.expires_at_ms - now_m).max(0),
-            })
-        });
+        let playlists = self.load_playlists_json(guild_id).await?;
+        let engine = self.status().await;
+
+        let active_cid = channel_id.map(str::trim).filter(|c| !c.is_empty());
         let decorate = |t: &QueueTrack| -> Value {
             let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
             if let Some(obj) = v.as_object_mut() {
@@ -1089,25 +1145,83 @@ impl BotEngine {
             }
             v
         };
-        let current = st
-            .current_track_id
-            .as_deref()
-            .and_then(|cid| queue_raw.iter().find(|t| t.id == cid))
-            .map(decorate);
-        let queue: Vec<Value> = queue_raw.iter().map(decorate).collect();
-        let playlists = self.load_playlists_json(guild_id).await?;
-        let engine = self.status().await;
+
+        let (
+            repeat_mode,
+            volume,
+            is_playing,
+            pos,
+            started_at_ms,
+            current_track_id,
+            current,
+            queue,
+            vote_skips,
+            vote_skip_needed,
+            room_listeners,
+            controller_json,
+        ) = if let Some(cid) = active_cid {
+            let ch = self.ensure_channel_state(guild_id, cid).await?;
+            let queue_raw = self.load_queue(guild_id, cid).await?;
+            let vote_skips = parse_string_vec(&ch.vote_skips_json);
+            let vote_skip_needed = ((listeners.max(1) as f64) * (st.vote_skip_ratio as f64 / 100.0))
+                .ceil()
+                .max(1.0) as usize;
+            let pos = effective_channel_position_ms(&ch, now_m);
+            let controller_json = self.active_controller(guild_id, cid).await.map(|c| {
+                json!({
+                    "user_id": c.user_id,
+                    "username": c.username,
+                    "remaining_ms": (c.expires_at_ms - now_m).max(0),
+                })
+            });
+            let current = ch
+                .current_track_id
+                .as_deref()
+                .and_then(|tid| queue_raw.iter().find(|t| t.id == tid))
+                .map(decorate);
+            let queue: Vec<Value> = queue_raw.iter().map(decorate).collect();
+            (
+                ch.repeat_mode,
+                ch.volume,
+                ch.is_playing != 0,
+                pos,
+                ch.started_at_ms,
+                ch.current_track_id,
+                current,
+                queue,
+                vote_skips,
+                vote_skip_needed,
+                listeners,
+                controller_json,
+            )
+        } else {
+            (
+                st.repeat_mode.clone(),
+                st.volume,
+                false,
+                0,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                1,
+                0,
+                None,
+            )
+        };
 
         Ok(json!({
             "guild_id": guild_id,
+            "channel_id": active_cid,
             "server_time_ms": now_m,
             "my_role": my_role.map(MusicRole::as_str),
             "settings": {
-                "channel_id": st.channel_id,
+                "channel_id": active_cid,
                 "dj_role_id": st.dj_role_id,
                 "queue_mode": st.queue_mode,
-                "repeat_mode": st.repeat_mode,
-                "volume": st.volume,
+                "repeat_mode": repeat_mode,
+                "volume": volume,
                 "max_queue_size": st.max_queue_size,
                 "max_track_secs": st.max_track_secs,
                 "vote_skip_ratio": st.vote_skip_ratio,
@@ -1116,14 +1230,15 @@ impl BotEngine {
                 "auto_playlist_auto_skip": st.auto_playlist_auto_skip != 0,
             },
             "playback": {
-                "is_playing": st.is_playing != 0,
+                "channel_id": active_cid,
+                "is_playing": is_playing,
                 "position_ms": pos,
-                "started_at_ms": st.started_at_ms,
-                "current_track_id": st.current_track_id,
+                "started_at_ms": started_at_ms,
+                "current_track_id": current_track_id,
                 "current_track": current,
                 "vote_skips": vote_skips,
                 "vote_skip_needed": vote_skip_needed,
-                "listeners": listeners,
+                "listeners": room_listeners,
                 "controller": controller_json,
             },
             "queue": queue,
@@ -1132,13 +1247,30 @@ impl BotEngine {
         }))
     }
 
-    async fn push_state(&self, guild_id: &str) {
+    async fn push_state(&self, guild_id: &str, channel_id: Option<&str>) {
         let tx = self.push_tx.read().await.clone();
         if let Some(tx) = tx
-            && let Ok(state) = self.build_state_payload(guild_id, None, 1).await
+            && let Ok(state) = self
+                .build_state_payload(guild_id, channel_id, None, 1)
+                .await
         {
-            let _ = tx.send((guild_id.to_string(), state));
+            let _ = tx.send((guild_id.to_string(), channel_id.map(str::to_string), state));
         }
+    }
+
+    async fn push_guild_refresh(&self, guild_id: &str) {
+        let channels: Vec<String> =
+            sqlx::query_scalar("SELECT channel_id FROM music_channel_state WHERE guild_id = ?")
+                .bind(guild_id)
+                .fetch_all(&self.db)
+                .await
+                .unwrap_or_default();
+        for cid in channels {
+            if !cid.is_empty() {
+                self.push_state(guild_id, Some(&cid)).await;
+            }
+        }
+        self.push_state(guild_id, None).await;
     }
 
     pub async fn get_track_cache_path(&self, guild_id: &str, track_id: &str) -> ApiResult<PathBuf> {
@@ -1168,18 +1300,24 @@ impl BotEngine {
             .await?;
         self.mark_track_ready(track_id, &path, resolved.as_ref())
             .await;
-        self.push_state(guild_id).await;
+        let cid = (!track.channel_id.is_empty()).then_some(track.channel_id.as_str());
+        self.push_state(guild_id, cid).await;
         Ok(path)
     }
 
-    async fn active_controller(&self, guild_id: &str) -> Option<ActiveController> {
+    async fn active_controller(
+        &self,
+        guild_id: &str,
+        channel_id: &str,
+    ) -> Option<ActiveController> {
         let now_m = now_ms();
+        let key = (guild_id.to_string(), channel_id.to_string());
         let mut guard = self.controllers.lock().await;
-        if let Some(c) = guard.get(guild_id) {
+        if let Some(c) = guard.get(&key) {
             if c.expires_at_ms > now_m {
                 return Some(c.clone());
             }
-            guard.remove(guild_id);
+            guard.remove(&key);
         }
         None
     }
@@ -1187,6 +1325,7 @@ impl BotEngine {
     async fn claim_or_verify_controller(
         &self,
         guild_id: &str,
+        channel_id: &str,
         actor: &ActorInfo,
         role: MusicRole,
     ) -> ApiResult<()> {
@@ -1194,8 +1333,9 @@ impl BotEngine {
             return Ok(());
         }
         let now_m = now_ms();
+        let key = (guild_id.to_string(), channel_id.to_string());
         let mut guard = self.controllers.lock().await;
-        if let Some(cur) = guard.get(guild_id)
+        if let Some(cur) = guard.get(&key)
             && cur.expires_at_ms > now_m
             && cur.user_id != actor.id
         {
@@ -1205,7 +1345,7 @@ impl BotEngine {
             )));
         }
         let since_ms = guard
-            .get(guild_id)
+            .get(&key)
             .filter(|c| c.user_id == actor.id && c.expires_at_ms > now_m)
             .map(|c| c.since_ms)
             .unwrap_or(now_m);
@@ -1215,7 +1355,7 @@ impl BotEngine {
             actor.username.clone()
         };
         guard.insert(
-            guild_id.to_string(),
+            key,
             ActiveController {
                 user_id: actor.id.clone(),
                 username: name,
@@ -1229,18 +1369,20 @@ impl BotEngine {
     async fn release_controller(
         &self,
         guild_id: &str,
+        channel_id: &str,
         actor: &ActorInfo,
         role: MusicRole,
     ) -> ApiResult<()> {
+        let key = (guild_id.to_string(), channel_id.to_string());
         let mut guard = self.controllers.lock().await;
-        if let Some(cur) = guard.get(guild_id) {
+        if let Some(cur) = guard.get(&key) {
             if cur.user_id != actor.id && role != MusicRole::Admin {
                 return Err(ApiError::BadRequestMsg(format!(
                     "only {} or a server admin can release DJ control",
                     cur.username
                 )));
             }
-            guard.remove(guild_id);
+            guard.remove(&key);
         }
         Ok(())
     }
@@ -1248,6 +1390,7 @@ impl BotEngine {
     async fn take_controller(
         &self,
         guild_id: &str,
+        channel_id: &str,
         actor: &ActorInfo,
         role: MusicRole,
     ) -> ApiResult<()> {
@@ -1258,9 +1401,10 @@ impl BotEngine {
             return Err(ApiError::BadRequest("missing actor id"));
         }
         let now_m = now_ms();
+        let key = (guild_id.to_string(), channel_id.to_string());
         let mut guard = self.controllers.lock().await;
         if role != MusicRole::Admin
-            && let Some(cur) = guard.get(guild_id)
+            && let Some(cur) = guard.get(&key)
             && cur.expires_at_ms > now_m
             && cur.user_id != actor.id
         {
@@ -1275,7 +1419,7 @@ impl BotEngine {
             actor.username.clone()
         };
         guard.insert(
-            guild_id.to_string(),
+            key,
             ActiveController {
                 user_id: actor.id.clone(),
                 username: name,
@@ -1286,19 +1430,27 @@ impl BotEngine {
         Ok(())
     }
 
+    async fn track_is_ready(&self, guild_id: &str, channel_id: &str, track_id: &str) -> bool {
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM music_queue WHERE id = ? AND guild_id = ? AND channel_id = ?",
+        )
+        .bind(track_id)
+        .bind(guild_id)
+        .bind(channel_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+            == Some("ready")
+    }
+
     async fn mark_track_ready(
         &self,
         track_id: &str,
         path: &Path,
         resolved: Option<&ResolvedStream>,
     ) {
-        let prev_status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM music_queue WHERE id = ?")
-                .bind(track_id)
-                .fetch_optional(&self.db)
-                .await
-                .ok()
-                .flatten();
         let filename = path
             .file_name()
             .and_then(|f| f.to_str())
@@ -1346,19 +1498,18 @@ impl BotEngine {
             .execute(&self.db)
             .await;
         }
-        // Reset playback clock when the active track finishes downloading so download time
-        // does not cause clients to skip ahead past 0:00.
-        if prev_status.as_deref() != Some("ready") {
-            let _ = sqlx::query(
-                "UPDATE music_settings SET started_at_ms = ?, updated_at = ?
-                 WHERE current_track_id = ? AND is_playing = 1 AND position_ms = 0",
-            )
-            .bind(now_ms())
-            .bind(now())
-            .bind(track_id)
-            .execute(&self.db)
-            .await;
-        }
+        // Start the playback clock once when the active track finishes downloading so
+        // download time does not skip ahead past 0:00, and never reset an already-running clock.
+        let _ = sqlx::query(
+            "UPDATE music_channel_state
+             SET started_at_ms = ? - MAX(position_ms, 0), updated_at = ?
+             WHERE current_track_id = ? AND is_playing = 1 AND started_at_ms IS NULL",
+        )
+        .bind(now_ms())
+        .bind(now())
+        .bind(track_id)
+        .execute(&self.db)
+        .await;
     }
 
     async fn mark_track_error(&self, track_id: &str, msg: &str) {
@@ -1370,14 +1521,15 @@ impl BotEngine {
                 .await;
     }
 
-    fn spawn_prefetch(&self, guild_id: String, track_id: String) {
+    fn spawn_prefetch(&self, guild_id: String, channel_id: String, track_id: String) {
         let this = self.clone();
         tokio::spawn(async move {
             let Ok(Some(track)) = sqlx::query_as::<_, QueueTrack>(
-                "SELECT * FROM music_queue WHERE id = ? AND guild_id = ?",
+                "SELECT * FROM music_queue WHERE id = ? AND guild_id = ? AND channel_id = ?",
             )
             .bind(&track_id)
             .bind(&guild_id)
+            .bind(&channel_id)
             .fetch_optional(&this.db)
             .await
             else {
@@ -1386,18 +1538,23 @@ impl BotEngine {
             if track.cached_file.is_some() && track.status == "ready" {
                 return;
             }
+            let claimed = sqlx::query(
+                "UPDATE music_queue SET status = 'resolving', error_message = NULL WHERE id = ? AND status = 'queued'",
+            )
+            .bind(&track_id)
+            .execute(&this.db)
+            .await
+            .map(|r| r.rows_affected() > 0)
+            .unwrap_or(false);
+            if !claimed {
+                return;
+            }
             let target = if !track.resolved_query.is_empty() {
                 track.resolved_query.clone()
             } else {
                 track.source_url.clone()
             };
-            let _ = sqlx::query(
-                "UPDATE music_queue SET status = 'resolving', error_message = NULL WHERE id = ?",
-            )
-            .bind(&track_id)
-            .execute(&this.db)
-            .await;
-            this.push_state(&guild_id).await;
+            this.push_state(&guild_id, Some(&channel_id)).await;
             match this
                 .ensure_cached(&target, &track.title, &track.artist, track.duration_ms)
                 .await
@@ -1405,49 +1562,56 @@ impl BotEngine {
                 Ok((p, r)) => this.mark_track_ready(&track_id, &p, r.as_ref()).await,
                 Err(e) => this.mark_track_error(&track_id, &e.message()).await,
             }
-            this.push_state(&guild_id).await;
+            this.push_state(&guild_id, Some(&channel_id)).await;
         });
     }
 
-    pub async fn prefetch_current_and_next(&self, guild_id: &str) {
+    pub async fn prefetch_current_and_next(&self, guild_id: &str, channel_id: &str) {
+        let key = (guild_id.to_string(), channel_id.to_string());
         {
             let mut workers = self.prefetch_workers.lock().await;
-            if workers.contains(guild_id) {
+            if workers.contains(&key) {
                 return;
             }
-            workers.insert(guild_id.to_string());
+            workers.insert(key.clone());
         }
         let this = self.clone();
         let gid = guild_id.to_string();
+        let cid = channel_id.to_string();
         tokio::spawn(async move {
             struct Guard {
-                set: Arc<Mutex<HashSet<String>>>,
-                gid: String,
+                set: Arc<Mutex<HashSet<(String, String)>>>,
+                key: (String, String),
+                released: bool,
             }
             impl Drop for Guard {
                 fn drop(&mut self) {
+                    if self.released {
+                        return;
+                    }
                     let set = self.set.clone();
-                    let gid = self.gid.clone();
+                    let key = self.key.clone();
                     tokio::spawn(async move {
-                        set.lock().await.remove(&gid);
+                        set.lock().await.remove(&key);
                     });
                 }
             }
-            let _guard = Guard {
+            let mut guard = Guard {
                 set: this.prefetch_workers.clone(),
-                gid: gid.clone(),
+                key: (gid.clone(), cid.clone()),
+                released: false,
             };
-            for _ in 0..6 {
-                let Ok(queue) = this.load_queue(&gid).await else {
+            for _ in 0..64 {
+                let Ok(queue) = this.load_queue(&gid, &cid).await else {
                     break;
                 };
-                let Ok(st) = this.ensure_settings(&gid).await else {
+                let Ok(ch) = this.ensure_channel_state(&gid, &cid).await else {
                     break;
                 };
-                let idx = st
+                let idx = ch
                     .current_track_id
                     .as_deref()
-                    .and_then(|cid| queue.iter().position(|t| t.id == cid))
+                    .and_then(|tid| queue.iter().position(|t| t.id == tid))
                     .unwrap_or(0);
                 let Some(track) = queue
                     .iter()
@@ -1458,18 +1622,23 @@ impl BotEngine {
                 else {
                     break;
                 };
+                let claimed = sqlx::query(
+                    "UPDATE music_queue SET status = 'resolving', error_message = NULL WHERE id = ? AND status = 'queued'",
+                )
+                .bind(&track.id)
+                .execute(&this.db)
+                .await
+                .map(|r| r.rows_affected() > 0)
+                .unwrap_or(false);
+                if !claimed {
+                    continue;
+                }
                 let target = if !track.resolved_query.is_empty() {
                     track.resolved_query.clone()
                 } else {
                     track.source_url.clone()
                 };
-                let _ = sqlx::query(
-                    "UPDATE music_queue SET status = 'resolving', error_message = NULL WHERE id = ?",
-                )
-                .bind(&track.id)
-                .execute(&this.db)
-                .await;
-                this.push_state(&gid).await;
+                this.push_state(&gid, Some(&cid)).await;
                 match this
                     .ensure_cached(&target, &track.title, &track.artist, track.duration_ms)
                     .await
@@ -1477,16 +1646,19 @@ impl BotEngine {
                     Ok((p, r)) => this.mark_track_ready(&track.id, &p, r.as_ref()).await,
                     Err(e) => this.mark_track_error(&track.id, &e.message()).await,
                 }
-                this.push_state(&gid).await;
+                this.push_state(&gid, Some(&cid)).await;
             }
+            this.prefetch_workers.lock().await.remove(&guard.key);
+            guard.released = true;
         });
     }
 
-    async fn renumber_queue(&self, guild_id: &str) -> ApiResult<()> {
+    async fn renumber_queue(&self, guild_id: &str, channel_id: &str) -> ApiResult<()> {
         let ids: Vec<(String,)> = sqlx::query_as(
-            "SELECT id FROM music_queue WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
+            "SELECT id FROM music_queue WHERE guild_id = ? AND channel_id = ? ORDER BY position ASC, created_at ASC",
         )
         .bind(guild_id)
+        .bind(channel_id)
         .fetch_all(&self.db)
         .await?;
         for (idx, (id,)) in ids.into_iter().enumerate() {
@@ -1499,8 +1671,13 @@ impl BotEngine {
         Ok(())
     }
 
-    async fn apply_fair_queue(&self, guild_id: &str, start_idx: usize) -> ApiResult<()> {
-        let queue = self.load_queue(guild_id).await?;
+    async fn apply_fair_queue(
+        &self,
+        guild_id: &str,
+        channel_id: &str,
+        start_idx: usize,
+    ) -> ApiResult<()> {
+        let queue = self.load_queue(guild_id, channel_id).await?;
         if start_idx >= queue.len() {
             return Ok(());
         }
@@ -1516,24 +1693,33 @@ impl BotEngine {
         Ok(())
     }
 
-    async fn advance_track(&self, guild_id: &str, force_skip: bool) -> ApiResult<()> {
+    async fn advance_track(
+        &self,
+        guild_id: &str,
+        channel_id: &str,
+        force_skip: bool,
+    ) -> ApiResult<()> {
         let st = self.ensure_settings(guild_id).await?;
-        let queue = self.load_queue(guild_id).await?;
+        let ch = self.ensure_channel_state(guild_id, channel_id).await?;
+        let queue = self.load_queue(guild_id, channel_id).await?;
         let now_m = now_ms();
 
-        if let Some(ref cur_id) = st.current_track_id {
-            if st.repeat_mode == "track" && !force_skip {
+        if let Some(ref cur_id) = ch.current_track_id {
+            if ch.repeat_mode == "track" && !force_skip {
+                let cur_ready = self.track_is_ready(guild_id, channel_id, cur_id).await;
+                let started = cur_ready.then_some(now_m);
                 sqlx::query(
-                    "UPDATE music_settings SET is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
-                .bind(now_m)
+                .bind(started)
                 .bind(now())
                 .bind(guild_id)
+                .bind(channel_id)
                 .execute(&self.db)
                 .await?;
                 return Ok(());
             }
-            if st.repeat_mode == "queue" {
+            if ch.repeat_mode == "queue" {
                 let max_pos = queue.iter().map(|t| t.position).max().unwrap_or(0);
                 sqlx::query("UPDATE music_queue SET position = ? WHERE id = ?")
                     .bind(max_pos + 1)
@@ -1541,27 +1727,39 @@ impl BotEngine {
                     .execute(&self.db)
                     .await?;
             } else {
-                sqlx::query("DELETE FROM music_queue WHERE id = ? AND guild_id = ?")
-                    .bind(cur_id)
-                    .bind(guild_id)
-                    .execute(&self.db)
-                    .await?;
+                sqlx::query(
+                    "DELETE FROM music_queue WHERE id = ? AND guild_id = ? AND channel_id = ?",
+                )
+                .bind(cur_id)
+                .bind(guild_id)
+                .bind(channel_id)
+                .execute(&self.db)
+                .await?;
             }
-            self.renumber_queue(guild_id).await?;
+            self.renumber_queue(guild_id, channel_id).await?;
         }
 
-        let remaining = self.load_queue(guild_id).await?;
+        let remaining = self.load_queue(guild_id, channel_id).await?;
         if let Some(next) = remaining.first() {
+            let started = (next.status == "ready").then_some(now_m);
             sqlx::query(
-                "UPDATE music_settings SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+                "UPDATE music_channel_state SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ? AND channel_id = ?",
             )
             .bind(&next.id)
-            .bind(now_m)
+            .bind(started)
             .bind(now())
             .bind(guild_id)
+            .bind(channel_id)
             .execute(&self.db)
             .await?;
-            self.prefetch_current_and_next(guild_id).await;
+            if next.status == "queued" {
+                self.spawn_prefetch(
+                    guild_id.to_string(),
+                    channel_id.to_string(),
+                    next.id.clone(),
+                );
+            }
+            self.prefetch_current_and_next(guild_id, channel_id).await;
             return Ok(());
         }
 
@@ -1583,11 +1781,12 @@ impl BotEngine {
                 let it = &items[pick_idx];
                 let tid = new_id();
                 sqlx::query(
-                    "INSERT INTO music_queue (id, guild_id, position, title, artist, duration_ms, source, source_url, resolved_query, thumbnail_url, requested_by, requested_by_name, is_auto, status, created_at)
-                     VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'system', 'Auto-Playlist', 1, 'queued', ?)",
+                    "INSERT INTO music_queue (id, guild_id, channel_id, position, title, artist, duration_ms, source, source_url, resolved_query, thumbnail_url, requested_by, requested_by_name, is_auto, status, created_at)
+                     VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'system', 'Auto-Playlist', 1, 'queued', ?)",
                 )
                 .bind(&tid)
                 .bind(guild_id)
+                .bind(channel_id)
                 .bind(&it.title)
                 .bind(&it.artist)
                 .bind(it.duration_ms)
@@ -1599,27 +1798,45 @@ impl BotEngine {
                 .execute(&self.db)
                 .await?;
                 sqlx::query(
-                    "UPDATE music_settings SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
                 .bind(&tid)
-                .bind(now_m)
                 .bind(now())
                 .bind(guild_id)
+                .bind(channel_id)
                 .execute(&self.db)
                 .await?;
-                self.prefetch_current_and_next(guild_id).await;
+                self.spawn_prefetch(guild_id.to_string(), channel_id.to_string(), tid);
+                self.prefetch_current_and_next(guild_id, channel_id).await;
                 return Ok(());
             }
         }
 
         sqlx::query(
-            "UPDATE music_settings SET current_track_id = NULL, is_playing = 0, position_ms = 0, started_at_ms = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+            "UPDATE music_channel_state SET current_track_id = NULL, is_playing = 0, position_ms = 0, started_at_ms = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ? AND channel_id = ?",
         )
         .bind(now())
         .bind(guild_id)
+        .bind(channel_id)
         .execute(&self.db)
         .await?;
         Ok(())
+    }
+
+    fn resolve_channel_id(actor: &ActorInfo, payload: &Value) -> Option<String> {
+        actor
+            .channel_id
+            .as_deref()
+            .or_else(|| payload["channel_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    }
+
+    fn require_channel_id(actor: &ActorInfo, payload: &Value) -> ApiResult<String> {
+        Self::resolve_channel_id(actor, payload).ok_or(ApiError::BadRequest(
+            "Join a voice channel in this server to play or control music",
+        ))
     }
 
     pub async fn handle_rpc(
@@ -1632,8 +1849,45 @@ impl BotEngine {
         let role = MusicRole::parse(&actor.role);
         match op {
             "get_state" => {
-                self.build_state_payload(guild_id, Some(role), actor.listeners)
+                let cid = Self::resolve_channel_id(&actor, &payload);
+                self.build_state_payload(guild_id, cid.as_deref(), Some(role), actor.listeners)
                     .await
+            }
+            "voice_member_left" => {
+                let Some(cid) = Self::resolve_channel_id(&actor, &payload) else {
+                    return Ok(json!({ "ok": true }));
+                };
+                let left_uid = payload["user_id"].as_str().unwrap_or(&actor.id);
+                let remaining = payload["remaining_listeners"].as_u64().unwrap_or(0);
+                let mut changed = false;
+                {
+                    let key = (guild_id.to_string(), cid.clone());
+                    let mut guard = self.controllers.lock().await;
+                    if guard.get(&key).is_some_and(|c| c.user_id == left_uid) {
+                        guard.remove(&key);
+                        changed = true;
+                    }
+                }
+                if remaining == 0 {
+                    let ch = self.ensure_channel_state(guild_id, &cid).await?;
+                    if ch.is_playing != 0 {
+                        let pos = effective_channel_position_ms(&ch, now_ms());
+                        sqlx::query(
+                            "UPDATE music_channel_state SET is_playing = 0, position_ms = ?, started_at_ms = NULL, updated_at = ? WHERE guild_id = ? AND channel_id = ?",
+                        )
+                        .bind(pos)
+                        .bind(now())
+                        .bind(guild_id)
+                        .bind(&cid)
+                        .execute(&self.db)
+                        .await?;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.push_state(guild_id, Some(&cid)).await;
+                }
+                Ok(json!({ "ok": true }))
             }
             "search" => {
                 let query = payload["q"].as_str().unwrap_or("").trim();
@@ -1692,7 +1946,8 @@ impl BotEngine {
                 Ok(json!({ "artists": artists }))
             }
             "artist_radio" => {
-                self.claim_or_verify_controller(guild_id, &actor, role)
+                let cid = Self::require_channel_id(&actor, &payload)?;
+                self.claim_or_verify_controller(guild_id, &cid, &actor, role)
                     .await?;
                 let artists: Vec<ArtistProfile> =
                     serde_json::from_value(payload["artists"].clone())
@@ -1717,13 +1972,14 @@ impl BotEngine {
                     return Err(ApiError::BadRequest("no tracks found for selected artists"));
                 }
                 let mut res = self
-                    .enqueue_drafts(guild_id, &actor, role, mixed, None, false)
+                    .enqueue_drafts(guild_id, &cid, &actor, role, mixed, None, false)
                     .await?;
                 res["artists_used"] = json!(artists_used);
                 Ok(res)
             }
             "enqueue" => {
-                self.claim_or_verify_controller(guild_id, &actor, role)
+                let cid = Self::require_channel_id(&actor, &payload)?;
+                self.claim_or_verify_controller(guild_id, &cid, &actor, role)
                     .await?;
                 let mut tracks_to_add = Vec::new();
                 let mut pl_name: Option<String> = None;
@@ -1786,6 +2042,7 @@ impl BotEngine {
                 }
                 self.enqueue_drafts(
                     guild_id,
+                    &cid,
                     &actor,
                     role,
                     tracks_to_add,
@@ -1798,32 +2055,37 @@ impl BotEngine {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to clear the queue"));
                 }
-                self.claim_or_verify_controller(guild_id, &actor, role)
+                let cid = Self::require_channel_id(&actor, &payload)?;
+                self.claim_or_verify_controller(guild_id, &cid, &actor, role)
                     .await?;
-                sqlx::query("DELETE FROM music_queue WHERE guild_id = ?")
+                sqlx::query("DELETE FROM music_queue WHERE guild_id = ? AND channel_id = ?")
                     .bind(guild_id)
+                    .bind(&cid)
                     .execute(&self.db)
                     .await?;
                 sqlx::query(
-                    "UPDATE music_settings SET current_track_id = NULL, is_playing = 0, position_ms = 0, started_at_ms = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET current_track_id = NULL, is_playing = 0, position_ms = 0, started_at_ms = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
                 .bind(now())
                 .bind(guild_id)
+                .bind(&cid)
                 .execute(&self.db)
                 .await?;
-                self.push_state(guild_id).await;
-                self.build_state_payload(guild_id, Some(role), actor.listeners)
+                self.push_state(guild_id, Some(&cid)).await;
+                self.build_state_payload(guild_id, Some(&cid), Some(role), actor.listeners)
                     .await
             }
             "remove_track" => {
+                let cid = Self::require_channel_id(&actor, &payload)?;
                 let tid = payload["track_id"]
                     .as_str()
                     .ok_or(ApiError::BadRequest("missing track_id"))?;
                 let row: Option<(String,)> = sqlx::query_as(
-                    "SELECT requested_by FROM music_queue WHERE id = ? AND guild_id = ?",
+                    "SELECT requested_by FROM music_queue WHERE id = ? AND guild_id = ? AND channel_id = ?",
                 )
                 .bind(tid)
                 .bind(guild_id)
+                .bind(&cid)
                 .fetch_optional(&self.db)
                 .await?;
                 let (requester,) = row.ok_or(ApiError::NotFound)?;
@@ -1833,35 +2095,39 @@ impl BotEngine {
                     ));
                 }
                 if role.is_dj() {
-                    self.claim_or_verify_controller(guild_id, &actor, role)
+                    self.claim_or_verify_controller(guild_id, &cid, &actor, role)
                         .await?;
                 }
-                let st = self.ensure_settings(guild_id).await?;
-                if st.current_track_id.as_deref() == Some(tid) {
-                    self.advance_track(guild_id, true).await?;
+                let ch = self.ensure_channel_state(guild_id, &cid).await?;
+                if ch.current_track_id.as_deref() == Some(tid) {
+                    self.advance_track(guild_id, &cid, true).await?;
                 } else {
-                    sqlx::query("DELETE FROM music_queue WHERE id = ? AND guild_id = ?")
-                        .bind(tid)
-                        .bind(guild_id)
-                        .execute(&self.db)
-                        .await?;
-                    self.renumber_queue(guild_id).await?;
+                    sqlx::query(
+                        "DELETE FROM music_queue WHERE id = ? AND guild_id = ? AND channel_id = ?",
+                    )
+                    .bind(tid)
+                    .bind(guild_id)
+                    .bind(&cid)
+                    .execute(&self.db)
+                    .await?;
+                    self.renumber_queue(guild_id, &cid).await?;
                 }
-                self.push_state(guild_id).await;
-                self.build_state_payload(guild_id, Some(role), actor.listeners)
+                self.push_state(guild_id, Some(&cid)).await;
+                self.build_state_payload(guild_id, Some(&cid), Some(role), actor.listeners)
                     .await
             }
             "move_track" => {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to reorder the queue"));
                 }
-                self.claim_or_verify_controller(guild_id, &actor, role)
+                let cid = Self::require_channel_id(&actor, &payload)?;
+                self.claim_or_verify_controller(guild_id, &cid, &actor, role)
                     .await?;
                 let tid = payload["track_id"]
                     .as_str()
                     .ok_or(ApiError::BadRequest("missing track_id"))?;
                 let dir = payload["direction"].as_str().unwrap_or("");
-                let mut queue = self.load_queue(guild_id).await?;
+                let mut queue = self.load_queue(guild_id, &cid).await?;
                 let Some(idx) = queue.iter().position(|t| t.id == tid) else {
                     return Err(ApiError::NotFound);
                 };
@@ -1881,8 +2147,8 @@ impl BotEngine {
                         .execute(&self.db)
                         .await?;
                 }
-                self.push_state(guild_id).await;
-                self.build_state_payload(guild_id, Some(role), actor.listeners)
+                self.push_state(guild_id, Some(&cid)).await;
+                self.build_state_payload(guild_id, Some(&cid), Some(role), actor.listeners)
                     .await
             }
             "control" => self.handle_control(guild_id, &actor, role, &payload).await,
@@ -1898,8 +2164,6 @@ impl BotEngine {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to delete playlists"));
                 }
-                self.claim_or_verify_controller(guild_id, &actor, role)
-                    .await?;
                 let pid = payload["playlist_id"]
                     .as_str()
                     .ok_or(ApiError::BadRequest("missing playlist_id"))?;
@@ -1908,12 +2172,14 @@ impl BotEngine {
                     .bind(guild_id)
                     .execute(&self.db)
                     .await?;
-                self.push_state(guild_id).await;
-                self.build_state_payload(guild_id, Some(role), actor.listeners)
+                self.push_guild_refresh(guild_id).await;
+                let cid = Self::resolve_channel_id(&actor, &payload);
+                self.build_state_payload(guild_id, cid.as_deref(), Some(role), actor.listeners)
                     .await
             }
             "queue_playlist" => {
-                self.claim_or_verify_controller(guild_id, &actor, role)
+                let cid = Self::require_channel_id(&actor, &payload)?;
+                self.claim_or_verify_controller(guild_id, &cid, &actor, role)
                     .await?;
                 let pid = payload["playlist_id"]
                     .as_str()
@@ -1940,16 +2206,18 @@ impl BotEngine {
                         thumbnail_url: it.thumbnail_url,
                     })
                     .collect();
-                self.enqueue_drafts(guild_id, &actor, role, drafts, None, false)
+                self.enqueue_drafts(guild_id, &cid, &actor, role, drafts, None, false)
                     .await
             }
             _ => Err(ApiError::BadRequest("unknown music RPC op")),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn enqueue_drafts(
         &self,
         guild_id: &str,
+        channel_id: &str,
         actor: &ActorInfo,
         role: MusicRole,
         drafts: Vec<TrackDraft>,
@@ -1957,7 +2225,8 @@ impl BotEngine {
         play_next: bool,
     ) -> ApiResult<Value> {
         let st = self.ensure_settings(guild_id).await?;
-        let existing = self.load_queue(guild_id).await?;
+        let ch = self.ensure_channel_state(guild_id, channel_id).await?;
+        let existing = self.load_queue(guild_id, channel_id).await?;
         let max_q = st.max_queue_size.max(10) as usize;
         let max_ms = st.max_track_secs.max(60) * 1000;
         let space = max_q.saturating_sub(existing.len());
@@ -1976,11 +2245,12 @@ impl BotEngine {
                 first_id = Some(tid.clone());
             }
             sqlx::query(
-                "INSERT INTO music_queue (id, guild_id, position, title, artist, duration_ms, source, source_url, resolved_query, thumbnail_url, requested_by, requested_by_name, is_auto, status, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?)",
+                "INSERT INTO music_queue (id, guild_id, channel_id, position, title, artist, duration_ms, source, source_url, resolved_query, thumbnail_url, requested_by, requested_by_name, is_auto, status, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?)",
             )
             .bind(&tid)
             .bind(guild_id)
+            .bind(channel_id)
             .bind(next_pos)
             .bind(d.title.chars().take(200).collect::<String>())
             .bind(d.artist.chars().take(120).collect::<String>())
@@ -2002,9 +2272,9 @@ impl BotEngine {
                 "all tracks exceeded max duration limit",
             ));
         }
-        let start_idx = if st.current_track_id.is_some() { 1 } else { 0 };
+        let start_idx = if ch.current_track_id.is_some() { 1 } else { 0 };
         if play_next && !existing.is_empty() {
-            let mut queue = self.load_queue(guild_id).await?;
+            let mut queue = self.load_queue(guild_id, channel_id).await?;
             queue[start_idx..].rotate_right(added);
             for (i, t) in queue.iter().enumerate() {
                 sqlx::query("UPDATE music_queue SET position=? WHERE id=?")
@@ -2014,37 +2284,39 @@ impl BotEngine {
                     .await?;
             }
         } else if st.queue_mode == "fair" {
-            self.apply_fair_queue(guild_id, start_idx).await?;
+            self.apply_fair_queue(guild_id, channel_id, start_idx)
+                .await?;
         }
-        let cur_is_auto = st
+        let cur_is_auto = ch
             .current_track_id
             .as_deref()
             .and_then(|cid| existing.iter().find(|t| t.id == cid))
             .is_some_and(|t| t.is_auto != 0);
-        if st.current_track_id.is_none() || (cur_is_auto && st.auto_playlist_auto_skip != 0) {
-            if cur_is_auto && let Some(ref cid) = st.current_track_id {
+        if ch.current_track_id.is_none() || (cur_is_auto && st.auto_playlist_auto_skip != 0) {
+            if cur_is_auto && let Some(ref cid) = ch.current_track_id {
                 let _ = sqlx::query("DELETE FROM music_queue WHERE id = ?")
                     .bind(cid)
                     .execute(&self.db)
                     .await;
-                let _ = self.renumber_queue(guild_id).await;
+                let _ = self.renumber_queue(guild_id, channel_id).await;
             }
             if let Some(ref fid) = first_id {
                 sqlx::query(
-                    "UPDATE music_settings SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
                 .bind(fid)
-                .bind(now_ms())
                 .bind(now())
                 .bind(guild_id)
+                .bind(channel_id)
                 .execute(&self.db)
                 .await?;
+                self.spawn_prefetch(guild_id.to_string(), channel_id.to_string(), fid.clone());
             }
         }
-        self.prefetch_current_and_next(guild_id).await;
-        self.push_state(guild_id).await;
+        self.prefetch_current_and_next(guild_id, channel_id).await;
+        self.push_state(guild_id, Some(channel_id)).await;
         let state = self
-            .build_state_payload(guild_id, Some(role), actor.listeners)
+            .build_state_payload(guild_id, Some(channel_id), Some(role), actor.listeners)
             .await?;
         Ok(
             json!({ "added": added, "added_count":added, "playlist_name": playlist_name, "state": state }),
@@ -2058,7 +2330,9 @@ impl BotEngine {
         role: MusicRole,
         b: &Value,
     ) -> ApiResult<Value> {
+        let cid = Self::require_channel_id(actor, b)?;
         let st = self.ensure_settings(guild_id).await?;
+        let ch = self.ensure_channel_state(guild_id, &cid).await?;
         let now_m = now_ms();
         let action = b["action"].as_str().unwrap_or("");
         if !matches!(
@@ -2066,21 +2340,21 @@ impl BotEngine {
             "vote_skip" | "ended" | "release_control" | "take_control"
         ) && role.is_dj()
         {
-            self.claim_or_verify_controller(guild_id, actor, role)
+            self.claim_or_verify_controller(guild_id, &cid, actor, role)
                 .await?;
         }
         match action {
             "release_control" => {
-                self.release_controller(guild_id, actor, role).await?;
+                self.release_controller(guild_id, &cid, actor, role).await?;
             }
             "take_control" => {
-                self.take_controller(guild_id, actor, role).await?;
+                self.take_controller(guild_id, &cid, actor, role).await?;
             }
             "vote_skip" => {
-                if st.current_track_id.is_none() {
+                if ch.current_track_id.is_none() {
                     return Err(ApiError::BadRequest("nothing is playing"));
                 }
-                let mut votes = parse_string_vec(&st.vote_skips_json);
+                let mut votes = parse_string_vec(&ch.vote_skips_json);
                 if !votes.contains(&actor.id) {
                     votes.push(actor.id.clone());
                 }
@@ -2088,34 +2362,38 @@ impl BotEngine {
                     .ceil()
                     .max(1.0) as usize;
                 if votes.len() >= needed {
-                    self.advance_track(guild_id, true).await?;
+                    self.advance_track(guild_id, &cid, true).await?;
                 } else {
-                    sqlx::query("UPDATE music_settings SET vote_skips_json = ?, updated_at = ? WHERE guild_id = ?")
-                        .bind(serde_json::to_string(&votes).unwrap_or_else(|_| "[]".into()))
-                        .bind(now())
-                        .bind(guild_id)
-                        .execute(&self.db)
-                        .await?;
+                    sqlx::query(
+                        "UPDATE music_channel_state SET vote_skips_json = ?, updated_at = ? WHERE guild_id = ? AND channel_id = ?",
+                    )
+                    .bind(serde_json::to_string(&votes).unwrap_or_else(|_| "[]".into()))
+                    .bind(now())
+                    .bind(guild_id)
+                    .bind(&cid)
+                    .execute(&self.db)
+                    .await?;
                 }
             }
             "ended" => {
-                if b["track_id"].as_str() == st.current_track_id.as_deref()
-                    && st.current_track_id.is_some()
+                if b["track_id"].as_str() == ch.current_track_id.as_deref()
+                    && ch.current_track_id.is_some()
                 {
-                    self.advance_track(guild_id, false).await?;
+                    self.advance_track(guild_id, &cid, false).await?;
                 }
             }
             "pause" => {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to pause"));
                 }
-                let pos = effective_position_ms(&st, now_m);
+                let pos = effective_channel_position_ms(&ch, now_m);
                 sqlx::query(
-                    "UPDATE music_settings SET is_playing = 0, position_ms = ?, started_at_ms = NULL, updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET is_playing = 0, position_ms = ?, started_at_ms = NULL, updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
                 .bind(pos)
                 .bind(now())
                 .bind(guild_id)
+                .bind(&cid)
                 .execute(&self.db)
                 .await?;
             }
@@ -2123,14 +2401,15 @@ impl BotEngine {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to control playback"));
                 }
-                if st.current_track_id.is_none() {
-                    self.advance_track(guild_id, true).await?;
+                if ch.current_track_id.is_none() {
+                    self.advance_track(guild_id, &cid, true).await?;
                 } else {
                     let cur_status: Option<String> = sqlx::query_scalar(
-                        "SELECT status FROM music_queue WHERE id = ? AND guild_id = ?",
+                        "SELECT status FROM music_queue WHERE id = ? AND guild_id = ? AND channel_id = ?",
                     )
-                    .bind(st.current_track_id.as_deref())
+                    .bind(ch.current_track_id.as_deref())
                     .bind(guild_id)
+                    .bind(&cid)
                     .fetch_optional(&self.db)
                     .await?;
                     if cur_status.as_deref() == Some("error") {
@@ -2138,28 +2417,36 @@ impl BotEngine {
                             "this track failed to load — retry, skip, or remove it",
                         ));
                     }
-                    let started = now_m - st.position_ms.max(0);
+                    let started = (cur_status.as_deref() == Some("ready"))
+                        .then_some(now_m - ch.position_ms.max(0));
                     sqlx::query(
-                        "UPDATE music_settings SET is_playing = 1, started_at_ms = ?, updated_at = ? WHERE guild_id = ?",
+                        "UPDATE music_channel_state SET is_playing = 1, started_at_ms = ?, updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                     )
                     .bind(started)
                     .bind(now())
                     .bind(guild_id)
+                    .bind(&cid)
                     .execute(&self.db)
                     .await?;
-                    self.prefetch_current_and_next(guild_id).await;
+                    if cur_status.as_deref() == Some("queued")
+                        && let Some(ref tid) = ch.current_track_id
+                    {
+                        self.spawn_prefetch(guild_id.to_string(), cid.clone(), tid.clone());
+                    }
+                    self.prefetch_current_and_next(guild_id, &cid).await;
                 }
             }
             "retry" => {
                 let tid = b["track_id"]
                     .as_str()
-                    .or(st.current_track_id.as_deref())
+                    .or(ch.current_track_id.as_deref())
                     .ok_or(ApiError::BadRequest("missing track_id"))?;
                 let row: Option<(String,)> = sqlx::query_as(
-                    "SELECT requested_by FROM music_queue WHERE id = ? AND guild_id = ?",
+                    "SELECT requested_by FROM music_queue WHERE id = ? AND guild_id = ? AND channel_id = ?",
                 )
                 .bind(tid)
                 .bind(guild_id)
+                .bind(&cid)
                 .fetch_optional(&self.db)
                 .await?;
                 let (requester,) = row.ok_or(ApiError::NotFound)?;
@@ -2169,33 +2456,35 @@ impl BotEngine {
                     ));
                 }
                 sqlx::query(
-                    "UPDATE music_queue SET status = 'queued', error_message = NULL, cached_file = NULL, resolved_url = NULL WHERE id = ? AND guild_id = ?",
+                    "UPDATE music_queue SET status = 'queued', error_message = NULL, cached_file = NULL, resolved_url = NULL WHERE id = ? AND guild_id = ? AND channel_id = ?",
                 )
                 .bind(tid)
                 .bind(guild_id)
+                .bind(&cid)
                 .execute(&self.db)
                 .await?;
-                if st.current_track_id.as_deref() == Some(tid) {
+                if ch.current_track_id.as_deref() == Some(tid) {
                     sqlx::query(
-                        "UPDATE music_settings SET is_playing = 1, position_ms = 0, started_at_ms = ?, updated_at = ? WHERE guild_id = ?",
+                        "UPDATE music_channel_state SET is_playing = 1, position_ms = 0, started_at_ms = NULL, updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                     )
-                    .bind(now_m)
                     .bind(now())
                     .bind(guild_id)
+                    .bind(&cid)
                     .execute(&self.db)
                     .await?;
                 }
-                self.spawn_prefetch(guild_id.to_string(), tid.to_string());
+                self.spawn_prefetch(guild_id.to_string(), cid.clone(), tid.to_string());
             }
             "stop" => {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to stop playback"));
                 }
                 sqlx::query(
-                    "UPDATE music_settings SET is_playing = 0, position_ms = 0, started_at_ms = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET is_playing = 0, position_ms = 0, started_at_ms = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
                 .bind(now())
                 .bind(guild_id)
+                .bind(&cid)
                 .execute(&self.db)
                 .await?;
             }
@@ -2205,29 +2494,39 @@ impl BotEngine {
                         "DJ role required to force-skip (use Vote Skip)",
                     ));
                 }
-                self.advance_track(guild_id, true).await?;
+                self.advance_track(guild_id, &cid, true).await?;
             }
             "prev" => {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to jump backwards"));
                 }
-                let queue = self.load_queue(guild_id).await?;
-                if let Some(cur) = st
+                let queue = self.load_queue(guild_id, &cid).await?;
+                if let Some(cur) = ch
                     .current_track_id
                     .as_deref()
-                    .and_then(|cid| queue.iter().position(|t| t.id == cid))
+                    .and_then(|tid| queue.iter().position(|t| t.id == tid))
                 {
                     let prev_idx = cur.saturating_sub(1);
+                    let prev_track = &queue[prev_idx];
+                    let started = (prev_track.status == "ready").then_some(now_m);
                     sqlx::query(
-                        "UPDATE music_settings SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+                        "UPDATE music_channel_state SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                     )
-                    .bind(&queue[prev_idx].id)
-                    .bind(now_m)
+                    .bind(&prev_track.id)
+                    .bind(started)
                     .bind(now())
                     .bind(guild_id)
+                    .bind(&cid)
                     .execute(&self.db)
                     .await?;
-                    self.prefetch_current_and_next(guild_id).await;
+                    if prev_track.status == "queued" {
+                        self.spawn_prefetch(
+                            guild_id.to_string(),
+                            cid.clone(),
+                            prev_track.id.clone(),
+                        );
+                    }
+                    self.prefetch_current_and_next(guild_id, &cid).await;
                 }
             }
             "play_track" => {
@@ -2238,10 +2537,11 @@ impl BotEngine {
                     .as_str()
                     .ok_or(ApiError::BadRequest("missing track_id"))?;
                 let status: Option<String> = sqlx::query_scalar(
-                    "SELECT status FROM music_queue WHERE id = ? AND guild_id = ?",
+                    "SELECT status FROM music_queue WHERE id = ? AND guild_id = ? AND channel_id = ?",
                 )
                 .bind(tid)
                 .bind(guild_id)
+                .bind(&cid)
                 .fetch_optional(&self.db)
                 .await?;
                 let status = status.ok_or(ApiError::NotFound)?;
@@ -2250,30 +2550,40 @@ impl BotEngine {
                         "this track failed to load — retry or remove it first",
                     ));
                 }
+                let started = (status == "ready").then_some(now_m);
                 sqlx::query(
-                    "UPDATE music_settings SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET current_track_id = ?, is_playing = 1, position_ms = 0, started_at_ms = ?, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
                 .bind(tid)
-                .bind(now_m)
+                .bind(started)
                 .bind(now())
                 .bind(guild_id)
+                .bind(&cid)
                 .execute(&self.db)
                 .await?;
-                self.prefetch_current_and_next(guild_id).await;
+                if status == "queued" {
+                    self.spawn_prefetch(guild_id.to_string(), cid.clone(), tid.to_string());
+                }
+                self.prefetch_current_and_next(guild_id, &cid).await;
             }
             "seek" => {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to seek"));
                 }
                 let pos = b["position_ms"].as_i64().unwrap_or(0).max(0);
-                let started = (st.is_playing != 0).then_some(now_m - pos);
+                let cur_ready = match ch.current_track_id.as_deref() {
+                    Some(tid) => self.track_is_ready(guild_id, &cid, tid).await,
+                    None => false,
+                };
+                let started = (ch.is_playing != 0 && cur_ready).then_some(now_m - pos);
                 sqlx::query(
-                    "UPDATE music_settings SET position_ms = ?, started_at_ms = ?, updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET position_ms = ?, started_at_ms = ?, updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
                 .bind(pos)
                 .bind(started)
                 .bind(now())
                 .bind(guild_id)
+                .bind(&cid)
                 .execute(&self.db)
                 .await?;
             }
@@ -2281,11 +2591,11 @@ impl BotEngine {
                 if !role.is_dj() {
                     return Err(ApiError::Forbidden("DJ role required to shuffle the queue"));
                 }
-                let queue = self.load_queue(guild_id).await?;
-                let start = st
+                let queue = self.load_queue(guild_id, &cid).await?;
+                let start = ch
                     .current_track_id
                     .as_deref()
-                    .and_then(|cid| queue.iter().position(|t| t.id == cid))
+                    .and_then(|tid| queue.iter().position(|t| t.id == tid))
                     .map(|i| i + 1)
                     .unwrap_or(0);
                 if start < queue.len() {
@@ -2303,7 +2613,7 @@ impl BotEngine {
                             .execute(&self.db)
                             .await?;
                     }
-                    self.prefetch_current_and_next(guild_id).await;
+                    self.prefetch_current_and_next(guild_id, &cid).await;
                 }
             }
             "set_volume" => {
@@ -2314,11 +2624,12 @@ impl BotEngine {
                 }
                 let vol = b["volume"].as_i64().unwrap_or(80).clamp(0, 200);
                 sqlx::query(
-                    "UPDATE music_settings SET volume = ?, updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET volume = ?, updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
                 .bind(vol)
                 .bind(now())
                 .bind(guild_id)
+                .bind(&cid)
                 .execute(&self.db)
                 .await?;
             }
@@ -2334,11 +2645,12 @@ impl BotEngine {
                     _ => "off",
                 };
                 sqlx::query(
-                    "UPDATE music_settings SET repeat_mode = ?, updated_at = ? WHERE guild_id = ?",
+                    "UPDATE music_channel_state SET repeat_mode = ?, updated_at = ? WHERE guild_id = ? AND channel_id = ?",
                 )
                 .bind(mode)
                 .bind(now())
                 .bind(guild_id)
+                .bind(&cid)
                 .execute(&self.db)
                 .await?;
             }
@@ -2361,8 +2673,8 @@ impl BotEngine {
             }
             _ => return Err(ApiError::BadRequest("unknown music control action")),
         }
-        self.push_state(guild_id).await;
-        self.build_state_payload(guild_id, Some(role), actor.listeners)
+        self.push_state(guild_id, Some(&cid)).await;
+        self.build_state_payload(guild_id, Some(&cid), Some(role), actor.listeners)
             .await
     }
 
@@ -2378,8 +2690,6 @@ impl BotEngine {
                 "Manage Server permission required to change Music Bot settings",
             ));
         }
-        self.claim_or_verify_controller(guild_id, actor, role)
-            .await?;
         let st = self.ensure_settings(guild_id).await?;
         let dj_role_id = if let Some(val) = b.get("dj_role_id") {
             val.as_str()
@@ -2461,8 +2771,9 @@ impl BotEngine {
         .bind(guild_id)
         .execute(&self.db)
         .await?;
-        self.push_state(guild_id).await;
-        self.build_state_payload(guild_id, Some(role), actor.listeners)
+        let cid = Self::resolve_channel_id(actor, b);
+        self.push_guild_refresh(guild_id).await;
+        self.build_state_payload(guild_id, cid.as_deref(), Some(role), actor.listeners)
             .await
     }
 
@@ -2492,7 +2803,8 @@ impl BotEngine {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if b["from_queue"].as_bool().unwrap_or(false) {
-            let queue = self.load_queue(guild_id).await?;
+            let cid = Self::require_channel_id(actor, b)?;
+            let queue = self.load_queue(guild_id, &cid).await?;
             items = queue
                 .into_iter()
                 .map(|t| TrackDraft {
@@ -2566,7 +2878,7 @@ impl BotEngine {
             .execute(&self.db)
             .await?;
         }
-        self.push_state(guild_id).await;
+        self.push_guild_refresh(guild_id).await;
         Ok(json!({"id":pid,"item_count":item_count}))
     }
 
@@ -2585,9 +2897,24 @@ impl BotEngine {
                         .fetch_one(&self.db)
                         .await
                         .unwrap_or(0);
-                let title: Option<String> = if let Some(ref cid) = st.current_track_id {
+                let active_rooms: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM music_channel_state WHERE guild_id = ? AND is_playing = 1",
+                )
+                .bind(&gid)
+                .fetch_one(&self.db)
+                .await
+                .unwrap_or(0);
+                let primary = self.primary_channel_id(&gid).await;
+                let primary_state = match primary.as_deref() {
+                    Some(cid) => self.ensure_channel_state(&gid, cid).await.ok(),
+                    None => None,
+                };
+                let title: Option<String> = if let Some(ref tid) = primary_state
+                    .as_ref()
+                    .and_then(|c| c.current_track_id.clone())
+                {
                     sqlx::query_scalar("SELECT title FROM music_queue WHERE id = ?")
-                        .bind(cid)
+                        .bind(tid)
                         .fetch_optional(&self.db)
                         .await
                         .ok()
@@ -2597,11 +2924,12 @@ impl BotEngine {
                 };
                 out.push(json!({
                     "guild_id": gid,
-                    "is_playing": st.is_playing != 0,
+                    "is_playing": active_rooms > 0,
+                    "active_rooms": active_rooms,
                     "queue_len": qlen,
                     "queue_mode": st.queue_mode,
-                    "repeat_mode": st.repeat_mode,
-                    "volume": st.volume,
+                    "repeat_mode": primary_state.as_ref().map(|c| c.repeat_mode.as_str()).unwrap_or(&st.repeat_mode),
+                    "volume": primary_state.as_ref().map(|c| c.volume).unwrap_or(st.volume),
                     "current_title": title,
                 }));
             }
@@ -2617,13 +2945,13 @@ pub fn split_urls(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn effective_position_ms(st: &MusicSettings, now_millis: i64) -> i64 {
-    if st.is_playing != 0
-        && let Some(started) = st.started_at_ms
+fn effective_channel_position_ms(ch: &ChannelPlaybackState, now_millis: i64) -> i64 {
+    if ch.is_playing != 0
+        && let Some(started) = ch.started_at_ms
     {
         return (now_millis - started).max(0);
     }
-    st.position_ms.max(0)
+    ch.position_ms.max(0)
 }
 
 fn parse_string_vec(json_str: &str) -> Vec<String> {
@@ -2952,56 +3280,264 @@ mod tests {
             username: "Alice".into(),
             role: "dj".into(),
             listeners: 2,
+            channel_id: Some("vc-1".into()),
         };
         let dj_b = ActorInfo {
             id: "dj-b".into(),
             username: "Bob".into(),
             role: "dj".into(),
             listeners: 2,
+            channel_id: Some("vc-1".into()),
         };
         let admin = ActorInfo {
             id: "admin-1".into(),
             username: "Owner".into(),
             role: "admin".into(),
             listeners: 2,
+            channel_id: Some("vc-1".into()),
         };
 
-        eng.claim_or_verify_controller("g1", &dj_a, MusicRole::Dj)
+        eng.claim_or_verify_controller("g1", "vc-1", &dj_a, MusicRole::Dj)
             .await
             .unwrap();
         let err = eng
-            .claim_or_verify_controller("g1", &dj_b, MusicRole::Dj)
+            .claim_or_verify_controller("g1", "vc-1", &dj_b, MusicRole::Dj)
             .await
             .unwrap_err();
         assert!(err.message().contains("Alice"));
 
+        // Different voice room in the same guild has its own independent DJ control lock.
+        eng.claim_or_verify_controller("g1", "vc-2", &dj_b, MusicRole::Dj)
+            .await
+            .unwrap();
+        assert_eq!(
+            eng.active_controller("g1", "vc-2").await.unwrap().user_id,
+            "dj-b"
+        );
+
         // Same DJ can continue controlling.
-        eng.claim_or_verify_controller("g1", &dj_a, MusicRole::Dj)
+        eng.claim_or_verify_controller("g1", "vc-1", &dj_a, MusicRole::Dj)
             .await
             .unwrap();
 
         // Non-admin DJ cannot release Alice's lock.
         assert!(
-            eng.release_controller("g1", &dj_b, MusicRole::Dj)
+            eng.release_controller("g1", "vc-1", &dj_b, MusicRole::Dj)
                 .await
                 .is_err()
         );
 
         // Admin can take over control cleanly.
-        eng.take_controller("g1", &admin, MusicRole::Admin)
+        eng.take_controller("g1", "vc-1", &admin, MusicRole::Admin)
             .await
             .unwrap();
-        let cur = eng.active_controller("g1").await.unwrap();
+        let cur = eng.active_controller("g1", "vc-1").await.unwrap();
         assert_eq!(cur.user_id, "admin-1");
 
         // Admin releases control, now Bob can acquire it.
-        eng.release_controller("g1", &admin, MusicRole::Admin)
+        eng.release_controller("g1", "vc-1", &admin, MusicRole::Admin)
             .await
             .unwrap();
-        eng.claim_or_verify_controller("g1", &dj_b, MusicRole::Dj)
+        eng.claim_or_verify_controller("g1", "vc-1", &dj_b, MusicRole::Dj)
             .await
             .unwrap();
-        assert_eq!(eng.active_controller("g1").await.unwrap().user_id, "dj-b");
+        assert_eq!(
+            eng.active_controller("g1", "vc-1").await.unwrap().user_id,
+            "dj-b"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mark_track_ready_starts_clock_once_and_never_resets_running_track() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("tiscord-clock-test-{}", new_id()));
+        let cfg = BotConfig {
+            bind: "127.0.0.1:0".into(),
+            admin_password: Some("secret".into()),
+            tiscord_url: "https://example.invalid".into(),
+            bot_token: String::new(),
+            data_dir: dir.display().to_string(),
+            database_url: "sqlite::memory:".into(),
+            cache_dir: dir.join("cache").display().to_string(),
+            cache_limit_mb: 128,
+        };
+        let eng = BotEngine::new(db.clone(), &cfg).await.unwrap();
+        eng.ensure_channel_state("g-clock", "vc-1").await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO music_queue (id, guild_id, channel_id, position, title, artist, duration_ms, source, source_url, resolved_query, requested_by, requested_by_name, is_auto, status, created_at)
+             VALUES ('t1', 'g-clock', 'vc-1', 0, 'Song', 'Artist', 180000, 'youtube', 'https://example.com', 'https://example.com', 'u1', 'Alice', 0, 'resolving', 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE music_channel_state SET current_track_id = 't1', is_playing = 1, position_ms = 0, started_at_ms = NULL WHERE guild_id = 'g-clock' AND channel_id = 'vc-1'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        // First mark_track_ready starts started_at_ms when it was NULL.
+        let fake_path = dir.join("cache").join("t1.webm");
+        eng.mark_track_ready("t1", &fake_path, None).await;
+        let st1 = eng.ensure_channel_state("g-clock", "vc-1").await.unwrap();
+        assert!(st1.started_at_ms.is_some());
+
+        // Simulate track playing for 45 seconds; a second mark_track_ready call must NOT reset started_at_ms.
+        let forty_five_sec_ago = now_ms() - 45_000;
+        sqlx::query(
+            "UPDATE music_channel_state SET started_at_ms = ? WHERE guild_id = 'g-clock' AND channel_id = 'vc-1'",
+        )
+        .bind(forty_five_sec_ago)
+        .execute(&db)
+        .await
+        .unwrap();
+        eng.mark_track_ready("t1", &fake_path, None).await;
+        let st2 = eng.ensure_channel_state("g-clock", "vc-1").await.unwrap();
+        assert_eq!(st2.started_at_ms, Some(forty_five_sec_ago));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn separate_voice_channels_in_same_guild_play_independently() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("tiscord-multiroom-test-{}", new_id()));
+        let cfg = BotConfig {
+            bind: "127.0.0.1:0".into(),
+            admin_password: Some("secret".into()),
+            tiscord_url: "https://example.invalid".into(),
+            bot_token: String::new(),
+            data_dir: dir.display().to_string(),
+            database_url: "sqlite::memory:".into(),
+            cache_dir: dir.join("cache").display().to_string(),
+            cache_limit_mb: 128,
+        };
+        let eng = BotEngine::new(db, &cfg).await.unwrap();
+
+        let mk_track = |title: &str, url: &str| {
+            json!({
+                "track": {
+                    "title": title,
+                    "artist": "Artist",
+                    "duration_ms": 180000,
+                    "source": "youtube",
+                    "source_url": url,
+                    "resolved_query": url,
+                    "thumbnail_url": null
+                }
+            })
+        };
+
+        // Enqueue without a voice channel fails.
+        let no_vc = ActorInfo {
+            id: "u0".into(),
+            username: "NoVoice".into(),
+            role: "dj".into(),
+            listeners: 0,
+            channel_id: None,
+        };
+        assert!(
+            eng.handle_rpc(
+                "enqueue",
+                "g-multi",
+                no_vc.clone(),
+                mk_track("X", "https://youtu.be/x")
+            )
+            .await
+            .is_err()
+        );
+
+        let room_a = ActorInfo {
+            id: "dj-a".into(),
+            username: "Alice".into(),
+            role: "dj".into(),
+            listeners: 2,
+            channel_id: Some("vc-a".into()),
+        };
+        let room_b = ActorInfo {
+            id: "dj-b".into(),
+            username: "Bob".into(),
+            role: "dj".into(),
+            listeners: 3,
+            channel_id: Some("vc-b".into()),
+        };
+
+        let res_a = eng
+            .handle_rpc(
+                "enqueue",
+                "g-multi",
+                room_a.clone(),
+                mk_track("Room A Track", "https://youtu.be/a1"),
+            )
+            .await
+            .unwrap();
+        let res_b = eng
+            .handle_rpc(
+                "enqueue",
+                "g-multi",
+                room_b.clone(),
+                mk_track("Room B Track", "https://youtu.be/b1"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res_a["state"]["channel_id"], "vc-a");
+        assert_eq!(
+            res_a["state"]["playback"]["current_track"]["title"],
+            "Room A Track"
+        );
+        assert_eq!(res_b["state"]["channel_id"], "vc-b");
+        assert_eq!(
+            res_b["state"]["playback"]["current_track"]["title"],
+            "Room B Track"
+        );
+
+        // Room A state only contains Room A's track; Room B only contains Room B's track.
+        let st_a = eng
+            .handle_rpc("get_state", "g-multi", room_a.clone(), json!({}))
+            .await
+            .unwrap();
+        let st_b = eng
+            .handle_rpc("get_state", "g-multi", room_b.clone(), json!({}))
+            .await
+            .unwrap();
+        let st_none = eng
+            .handle_rpc("get_state", "g-multi", no_vc, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(st_a["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(st_a["queue"][0]["title"], "Room A Track");
+        assert_eq!(st_b["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(st_b["queue"][0]["title"], "Room B Track");
+        assert_eq!(st_none["queue"].as_array().unwrap().len(), 0);
+        assert_eq!(st_none["playback"]["is_playing"], false);
+        assert!(st_none["playback"]["current_track"].is_null());
+
+        // Pausing Room A leaves Room B playing.
+        eng.handle_rpc(
+            "control",
+            "g-multi",
+            room_a.clone(),
+            json!({ "action": "pause" }),
+        )
+        .await
+        .unwrap();
+        let st_a2 = eng
+            .handle_rpc("get_state", "g-multi", room_a, json!({}))
+            .await
+            .unwrap();
+        let st_b2 = eng
+            .handle_rpc("get_state", "g-multi", room_b, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(st_a2["playback"]["is_playing"], false);
+        assert_eq!(st_b2["playback"]["is_playing"], true);
 
         let _ = std::fs::remove_dir_all(dir);
     }

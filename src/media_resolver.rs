@@ -3044,6 +3044,17 @@ impl NativeResolver {
                     "chunk returned HTTP {code}"
                 )));
             }
+            if offset > 0 && resp.status() == reqwest::StatusCode::OK {
+                tracing::warn!(
+                    offset,
+                    end,
+                    total_len,
+                    "upstream ignored Range header on continuation chunk"
+                );
+                return Err(ApiError::BadRequest(
+                    "upstream ignored Range header on audio chunk",
+                ));
+            }
             let bytes = resp
                 .bytes()
                 .await
