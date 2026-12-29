@@ -498,9 +498,10 @@ async fn guild_detail(
     _auth: AdminAuth,
     Path(guild_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let active_cid = s.engine.primary_channel_id(&guild_id).await;
     let state = s
         .engine
-        .build_state_payload(&guild_id, Some(MusicRole::Admin), 1)
+        .build_state_payload(&guild_id, active_cid.as_deref(), Some(MusicRole::Admin), 1)
         .await?;
     Ok(Json(state))
 }
@@ -529,11 +530,21 @@ async fn guild_control(
         }
         _ => return Err(ApiError::BadRequest("unsupported guild control op")),
     };
+    let channel_id = b.payload["channel_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(String::from);
+    let channel_id = match channel_id {
+        Some(c) => Some(c),
+        None => s.engine.primary_channel_id(&guild_id).await,
+    };
     let actor = ActorInfo {
         id: "admin-console".into(),
         username: "Admin Console".into(),
         role: "admin".into(),
         listeners: 1,
+        channel_id,
     };
     let res = s.engine.handle_rpc(op, &guild_id, actor, b.payload).await?;
     Ok(Json(res))

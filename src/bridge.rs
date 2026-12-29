@@ -82,8 +82,10 @@ pub fn spawn_bridge(cfg: BotConfig, engine: BotEngine, handle: BridgeHandle) {
         let stream_client = reqwest::Client::builder()
             .use_preconfigured_tls(crate::config::outbound_tls_config())
             .no_proxy()
-            .timeout(Duration::from_secs(120))
+            // Do not set a total request timeout here: browsers throttle reading audio
+            // streams while playing, so long tracks stay open for the track's full duration.
             .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .expect("bridge stream client");
 
@@ -131,7 +133,7 @@ async fn run_once(
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
-    let (push_tx, mut push_rx) = mpsc::unbounded_channel::<(String, Value)>();
+    let (push_tx, mut push_rx) = mpsc::unbounded_channel::<(String, Option<String>, Value)>();
     engine.set_push_sender(push_tx).await;
 
     let eng_status = engine.status().await;
@@ -165,10 +167,11 @@ async fn run_once(
 
     let push_out = out_tx.clone();
     let push_task = tokio::spawn(async move {
-        while let Some((guild_id, state)) = push_rx.recv().await {
+        while let Some((guild_id, channel_id, state)) = push_rx.recv().await {
             let msg = json!({
                 "type": "music.state",
                 "guild_id": guild_id,
+                "channel_id": channel_id,
                 "state": state,
             });
             if push_out

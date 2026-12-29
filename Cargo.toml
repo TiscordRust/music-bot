@@ -1,6 +1,6 @@
 [package]
 name = "tiscord-music-bot"
-version = "0.1.0"
+version = "0.5.3"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Standalone Discord-style Music Bot service for Tiscord (YouTube, YT Music, SoundCloud, Spotify, Cookie Failover Pool, HTTP/SOCKS Proxy, Optional yt-dlp + bgutil Sidecar, and Web Admin Console)"
